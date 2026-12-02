@@ -654,6 +654,7 @@ DEFAULT_MUSIC_SEED = [
     ("chill", "Dirt", "Vandalism", "/music/vandalism_dirt.mp3"),
     ("femboy", "ALL MY FELLAS", "Frizk", "/music/frizk_all_my_fellas.mp3"),
     ("femboy", "Не Фурри", "The Paws Element, t2x2", "/music/t2x2_ne_furry.mp3"),
+    ("vibecoder", "Нейронка", "Ksenon", "/music/ksenon_neironka.mp3"),
 ]
 for _f, _t, _a, _u in DEFAULT_MUSIC_SEED:
     cursor.execute("SELECT 1 FROM music_tracks WHERE url=? LIMIT 1", (_u,))
