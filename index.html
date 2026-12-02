@@ -1283,6 +1283,7 @@
       <button class="discord-tab-btn active" data-mtab="gamer" onclick="switchMusicTab('gamer')">🎮 Геймеры</button>
       <button class="discord-tab-btn" data-mtab="femboy" onclick="switchMusicTab('femboy')">🎀 Фембои</button>
       <button class="discord-tab-btn" data-mtab="chill" onclick="switchMusicTab('chill')">🌌 Загадочная</button>
+      <button class="discord-tab-btn" data-mtab="vibecoder" onclick="switchMusicTab('vibecoder')">💻 Вайбкодерам</button>
       <button class="discord-tab-btn" data-mtab="suggest" onclick="switchMusicTab('suggest')">📩 Предложить</button>
       <button class="discord-tab-btn" id="music-admin-tab-btn" data-mtab="admin" style="display:none;" onclick="switchMusicTab('admin')">⚡ Админ</button>
     </div>
@@ -1296,6 +1297,7 @@
         <option value="gamer">🎮 В плейлист для геймеров</option>
         <option value="femboy">🎀 В плейлист для фембоев</option>
         <option value="chill">🌌 Более спокойная и загадочная музыка</option>
+        <option value="vibecoder">💻 Треки для вайбкодеров</option>
       </select>
       <div style="display:flex; gap:6px; align-items:center;">
         <input type="text" id="music-req-url" class="modal-input" placeholder="Ссылка на трек (https://...) или загрузите файл">
@@ -1316,6 +1318,7 @@
           <option value="gamer">🎮 Для геймеров</option>
           <option value="femboy">🎀 Для фембоев</option>
           <option value="chill">🌌 Спокойная и загадочная</option>
+          <option value="vibecoder">💻 Для вайбкодеров</option>
         </select>
         <input type="text" id="music-adm-artist" class="modal-input" style="padding:8px;" placeholder="Исполнитель">
       </div>
@@ -11759,6 +11762,10 @@ function switchMusicTab(tab) {
     banner.style.display = 'block';
     banner.innerHTML = '🌌 <b>Более спокойная и загадочная музыка:</b> Атмосферные треки для ночных переписок, чилла и раздумий.<br><span style="color:var(--warn); font-size:11px;">⚠️ Предупреждение: в некоторых треках может присутствовать ненормативная лексика (мат).</span>';
     renderMusicList('chill');
+  } else if (tab === 'vibecoder') {
+    banner.style.display = 'block';
+    banner.innerHTML = '💻 <b>Треки для вайбкодеров:</b> Саундтреки для кодинга, деплоя и ночных сессий с ИИ.<br><span style="color:var(--warn); font-size:11px;">⚠️ Предупреждение: в треках может присутствовать ненормативная лексика (мат).</span>';
+    renderMusicList('vibecoder');
   } else {
     banner.style.display = 'none';
     if (tab === 'admin') loadMusicAdminRequests();
@@ -11813,7 +11820,7 @@ function startCurrentMusicTrack() {
   const bar = document.getElementById('music-mini-bar');
   if (!tr || !au || !bar) return;
   bar.classList.add('active');
-  document.getElementById('music-mini-badge').textContent = tr.fandom === 'femboy' ? '🎀' : (tr.fandom === 'chill' ? '🌌' : '🎮');
+  document.getElementById('music-mini-badge').textContent = tr.fandom === 'femboy' ? '🎀' : (tr.fandom === 'chill' ? '🌌' : (tr.fandom === 'vibecoder' ? '💻' : '🎮'));
   document.getElementById('music-mini-title').textContent = (tr.artist ? tr.artist + ' — ' : '') + tr.title;
   au.src = tr.url.startsWith('/') ? (BACKEND_URL + tr.url) : tr.url;
   au.volume = Math.max(0, Math.min(1, musicVolume / 100));
@@ -11826,7 +11833,7 @@ function startCurrentMusicTrack() {
     showToast('Ссылка не является прямым аудио-потоком — открываю в новой вкладке', 'warning');
     window.open(tr.url, '_blank');
   });
-  if (musicCurrentTab === 'gamer' || musicCurrentTab === 'femboy' || musicCurrentTab === 'chill') renderMusicList(musicCurrentTab);
+  if (musicCurrentTab === 'gamer' || musicCurrentTab === 'femboy' || musicCurrentTab === 'chill' || musicCurrentTab === 'vibecoder') renderMusicList(musicCurrentTab);
 }
 
 function musicTogglePlay() {
