@@ -1102,6 +1102,7 @@
       </div>
       <div class="call-head-actions">
         <span id="call-net-stats" title="Пинг и тип WebRTC-соединения">● P2P</span>
+        <span id="call-e2ee-badge" style="font-size: 11px; padding: 2px 7px; border-radius: 8px; background: rgba(0,255,136,0.12); border: 1px solid rgba(0,255,136,0.35); color: #5bffb0; display: none;" title="Сквозное шифрование DTLS-SRTP + ECDH AES-GCM">🔐 E2EE</span>
         <div id="call-quality-warning" style="font-size: 11px; color: var(--warn); display: none;"></div>
         <span class="call-timer" id="call-timer" style="display:none;">00:00</span>
         <button class="call-mini-btn" id="call-minimize-btn" title="Свернуть звонок — можно продолжать пользоваться сайтом">🗕 Свернуть</button>
@@ -2235,6 +2236,250 @@ const BACKEND_URL = (typeof window !== 'undefined' && (location.hostname === 'lo
   : "https://utopiachat.alwaysdata.net";
 
 let currentUser = null, currentSessionToken = null;
+(function setupAuthFetchAndE2EE() {
+  if (typeof window === 'undefined' || window._utopiaFetchPatched) return;
+  window._utopiaFetchPatched = true;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function(input, init) {
+    try {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const isApiUrl = url && ((typeof BACKEND_URL === 'string' && BACKEND_URL && url.startsWith(BACKEND_URL)) || (url.startsWith('/') && !url.startsWith('//')));
+      if (isApiUrl && currentSessionToken) {
+        const opts = init ? Object.assign({}, init) : {};
+        const hdrs = new Headers(opts.headers || (typeof input !== 'string' && input && input.headers) || undefined);
+        if (!hdrs.has('X-Session-Token')) hdrs.set('X-Session-Token', currentSessionToken);
+        if (currentUser && !hdrs.has('X-Session-User')) hdrs.set('X-Session-User', currentUser);
+        opts.headers = hdrs;
+        return origFetch(input, opts);
+      }
+    } catch (_) {}
+    return origFetch(input, init);
+  };
+})();
+
+window.UtopiaE2EE = (() => {
+  const hasCrypto = () => typeof window !== 'undefined' && window.crypto && window.crypto.subtle;
+  let selfNick = '';
+  let selfPrivKey = null;
+  let selfPubJwk = null;
+  let selfPubFp = '';
+  const peerPubCache = new Map();
+  const sharedKeyCache = new Map();
+  const safetyCodeCache = new Map();
+
+  function b64e(buf) {
+    const u = new Uint8Array(buf);
+    let s = '';
+    for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+    return btoa(s);
+  }
+  function b64d(str) {
+    const s = atob(str);
+    const u = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+    return u;
+  }
+  async function fpOfJwk(jwk) {
+    const raw = new TextEncoder().encode((jwk.x || '') + '.' + (jwk.y || ''));
+    const h = await crypto.subtle.digest('SHA-256', raw);
+    return Array.from(new Uint8Array(h)).slice(0, 4).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function initForUser(nick) {
+    if (!hasCrypto() || !nick) return false;
+    const low = String(nick).toLowerCase();
+    if (selfNick === low && selfPrivKey) return true;
+    try {
+      const privStr = localStorage.getItem('utopia_e2ee_priv_' + low);
+      const pubStr = localStorage.getItem('utopia_e2ee_pub_' + low);
+      let privJwk = privStr ? JSON.parse(privStr) : null;
+      let pubJwk = pubStr ? JSON.parse(pubStr) : null;
+      if (!privJwk || !pubJwk) {
+        const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
+        privJwk = await crypto.subtle.exportKey('jwk', kp.privateKey);
+        pubJwk = await crypto.subtle.exportKey('jwk', kp.publicKey);
+        localStorage.setItem('utopia_e2ee_priv_' + low, JSON.stringify(privJwk));
+        localStorage.setItem('utopia_e2ee_pub_' + low, JSON.stringify(pubJwk));
+      }
+      selfPrivKey = await crypto.subtle.importKey('jwk', privJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey']);
+      selfPubJwk = { kty: pubJwk.kty, crv: pubJwk.crv, x: pubJwk.x, y: pubJwk.y };
+      selfPubFp = await fpOfJwk(selfPubJwk);
+      selfNick = low;
+      sharedKeyCache.clear();
+      safetyCodeCache.clear();
+      await fetch(`${BACKEND_URL}/e2ee/key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ e2ee_pub: JSON.stringify(selfPubJwk), session_token: currentSessionToken || '' })
+      }).catch(() => {});
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  async function getPeerPub(partner) {
+    const low = String(partner || '').trim().toLowerCase();
+    if (!low) return null;
+    if (peerPubCache.has(low)) return peerPubCache.get(low);
+    try {
+      const r = await fetch(`${BACKEND_URL}/e2ee/key/${encodeURIComponent(partner)}`);
+      const d = await r.json();
+      if (d && d.status === 'ok' && d.e2ee_pub) {
+        const jwk = JSON.parse(d.e2ee_pub);
+        peerPubCache.set(low, jwk);
+        return jwk;
+      }
+    } catch (_) {}
+    return null;
+  }
+  async function getSharedKey(partner, refreshPeer = false) {
+    if (!hasCrypto() || !selfPrivKey || !partner) return null;
+    const low = String(partner).trim().toLowerCase();
+    if (!refreshPeer && sharedKeyCache.has(low)) return sharedKeyCache.get(low);
+    if (refreshPeer) peerPubCache.delete(low);
+    const jwk = await getPeerPub(partner);
+    if (!jwk) return null;
+    try {
+      const peerKey = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+      const aesKey = await crypto.subtle.deriveKey(
+        { name: 'ECDH', public: peerKey },
+        selfPrivKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+      sharedKeyCache.set(low, aesKey);
+      return aesKey;
+    } catch (_) {
+      return null;
+    }
+  }
+  async function getSafetyCode(partner) {
+    if (!hasCrypto() || !selfPubJwk || !partner) return '';
+    const low = String(partner).trim().toLowerCase();
+    if (safetyCodeCache.has(low)) return safetyCodeCache.get(low);
+    const peerJwk = await getPeerPub(partner);
+    if (!peerJwk) return '';
+    try {
+      const a = (selfPubJwk.x || '') + ':' + (selfPubJwk.y || '');
+      const b = (peerJwk.x || '') + ':' + (peerJwk.y || '');
+      const pair = [a, b].sort().join('|');
+      const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pair));
+      const arr = new Uint8Array(h);
+      const num = (((arr[0] << 16) | (arr[1] << 8) | arr[2]) % 900000 + 100000).toString();
+      const code = num.slice(0, 3) + '-' + num.slice(3);
+      safetyCodeCache.set(low, code);
+      return code;
+    } catch (_) {
+      return '';
+    }
+  }
+  function getPartnerFromChatId(chatId) {
+    if (!chatId || !String(chatId).startsWith('dm_')) return null;
+    const meta = window.chatsMeta && window.chatsMeta[chatId];
+    const me = String(currentUser || '').toLowerCase();
+    if (meta) {
+      if (meta.partner) return meta.partner;
+      if (meta.direct_user1 || meta.direct_user2) {
+        return String(meta.direct_user1 || '').toLowerCase() === me ? (meta.direct_user2 || null) : (meta.direct_user1 || null);
+      }
+      if (meta.name && String(meta.name).includes('@')) {
+        const idx = String(meta.name).lastIndexOf('@');
+        const nm = String(meta.name).slice(idx + 1).trim();
+        if (nm) return nm;
+      }
+    }
+    const raw = String(chatId).slice(3);
+    if (me && raw.startsWith(me + '_')) return raw.slice(me.length + 1);
+    if (me && raw.endsWith('_' + me)) return raw.slice(0, raw.length - me.length - 1);
+    return null;
+  }
+  async function encryptForPartner(partner, plain) {
+    if (!plain || String(plain).startsWith('E2EE1:')) return plain;
+    const aes = await getSharedKey(partner, false);
+    if (!aes) return plain;
+    try {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, new TextEncoder().encode(String(plain)));
+      return `E2EE1:${selfPubFp}:${b64e(iv)}:${b64e(ct)}`;
+    } catch (_) {
+      return plain;
+    }
+  }
+  async function decryptForPartner(partner, raw) {
+    if (!raw || typeof raw !== 'string' || !raw.startsWith('E2EE1:')) return { text: raw, e2ee: false };
+    const parts = raw.split(':');
+    if (parts.length !== 4) return { text: raw, e2ee: false };
+    const aes = await getSharedKey(partner, false);
+    if (!aes) return { text: '🔒 [Зашифровано E2EE]', e2ee: true };
+    try {
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(parts[2]) }, aes, b64d(parts[3]));
+      return { text: new TextDecoder().decode(pt), e2ee: true };
+    } catch (_) {
+      const aesFresh = await getSharedKey(partner, true);
+      if (aesFresh && aesFresh !== aes) {
+        try {
+          const pt2 = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(parts[2]) }, aesFresh, b64d(parts[3]));
+          return { text: new TextDecoder().decode(pt2), e2ee: true };
+        } catch (_) {}
+      }
+      return { text: '🔒 [Сообщение с другого ключа устройства]', e2ee: true };
+    }
+  }
+  async function encryptForChat(chatId, plain) {
+    const partner = getPartnerFromChatId(chatId);
+    if (!partner) return plain;
+    return await encryptForPartner(partner, plain);
+  }
+  async function decryptMsgObj(chatId, msg) {
+    if (!msg) return msg;
+    const partner = getPartnerFromChatId(chatId);
+    if (!partner) return msg;
+    if (msg.text && String(msg.text).startsWith('E2EE1:')) {
+      const res = await decryptForPartner(partner, msg.text);
+      msg.text = res.text;
+      msg._e2ee = res.e2ee;
+    }
+    if (msg.reply_to_text && String(msg.reply_to_text).startsWith('E2EE1:')) {
+      const rr = await decryptForPartner(partner, msg.reply_to_text);
+      msg.reply_to_text = rr.text;
+    }
+    return msg;
+  }
+  const SIG_ENC_ACTIONS = new Set(['call_offer', 'call_answer', 'call_ice', 'call_chat', 'call_reaction', 'call_sfx']);
+  async function encryptSignalPayload(payload) {
+    if (!payload || payload.group || !payload.target || !SIG_ENC_ACTIONS.has(payload.action)) return payload;
+    const secret = {};
+    for (const k of ['sdp', 'candidate', 'text', 'emoji', 'sfx']) {
+      if (payload[k] !== undefined) secret[k] = payload[k];
+    }
+    if (!Object.keys(secret).length) return payload;
+    const enc = await encryptForPartner(payload.target, JSON.stringify(secret));
+    if (!String(enc).startsWith('E2EE1:')) return payload;
+    const out = Object.assign({}, payload, { enc_payload: enc });
+    for (const k of ['sdp', 'candidate', 'text', 'emoji', 'sfx']) delete out[k];
+    return out;
+  }
+  async function decryptSignalPayload(data) {
+    if (!data || !data.enc_payload || !data.caller) return data;
+    const res = await decryptForPartner(data.caller, data.enc_payload);
+    if (res.text && res.text.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(res.text);
+        return Object.assign({}, data, parsed, { _e2eeSignal: true });
+      } catch (_) {}
+    }
+    return data;
+  }
+  async function updateCallBadge(partner) {
+    const b = document.getElementById('call-e2ee-badge');
+    if (!b) return;
+    if (!partner) { b.style.display = 'none'; return; }
+    const code = await getSafetyCode(partner);
+    b.style.display = 'inline-flex';
+    b.textContent = code ? `🔐 E2EE • ${code}` : '🔐 DTLS-SRTP';
+  }
+  return { initForUser, getPartnerFromChatId, encryptForChat, decryptMsgObj, encryptSignalPayload, decryptSignalPayload, updateCallBadge };
+})();
 let myAvatarUrl = '';
   let isSuperAdmin = false, isAdmin = false, myAdminPerms = {};
   let isSiteOwner = false;          // ранг владельца всего сайта
@@ -2481,13 +2726,24 @@ function promptAction(title, text, defaultValue = '', placeholder = '') {
   });
 }
 
+function safeMediaUrl(u) {
+  if (!u || typeof u !== 'string') return '';
+  const s = u.trim();
+  const low = s.toLowerCase();
+  if (low.startsWith('https://') || low.startsWith('http://') || (s.startsWith('/') && !s.startsWith('//')) || low.startsWith('blob:')) return s;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);/i.test(low)) return s;
+  return '';
+}
+
 function openImgLightbox(url) {
+  const safe = safeMediaUrl(url);
+  if (!safe) return;
   const lb = document.getElementById('img-lightbox');
   const src = document.getElementById('img-lightbox-src');
   const dl = document.getElementById('img-lightbox-dl');
   if (!lb || !src) return;
-  src.src = url;
-  if (dl) dl.href = url;
+  src.src = safe;
+  if (dl) dl.href = safe;
   lb.style.display = 'flex';
 }
 
@@ -2771,6 +3027,7 @@ async function login(nickname, password) {
     requestCallNotifications();
     if (typeof loadClickerForUser === 'function') loadClickerForUser(currentUser);
     if (typeof connectSignalWs === 'function') connectSignalWs();
+    if (window.UtopiaE2EE) UtopiaE2EE.initForUser(currentUser);
     refreshRtcIceConfig();
 
     await loadChats();
@@ -3418,6 +3675,11 @@ async function loadChats() {
       c.voice_states.forEach(st => { if (st && st.nickname) m[peerKey(st.nickname)] = st; });
       voiceRoomStates[c.id] = m;
     }
+    if (c.pinned_msg && c.pinned_msg.text && String(c.pinned_msg.text).startsWith('E2EE1:') && window.UtopiaE2EE) {
+      UtopiaE2EE.decryptMsgObj(c.id, c.pinned_msg).then(() => {
+        if (c.id === activeChatId && typeof renderPinnedBar === 'function') renderPinnedBar(c.id);
+      }).catch(() => {});
+    }
   });
   latestChatsCache = chats;
   if (!window._friendsOnlineSyncTs || Date.now() - window._friendsOnlineSyncTs > 8000) {
@@ -3593,8 +3855,9 @@ function connectSignalWs() {
       } catch (_) {}
     }
   };
-  sw.onmessage = (e) => {
+  sw.onmessage = async (e) => {
     let data; try { data = JSON.parse(e.data); } catch (_) { return; }
+    if (data && data.enc_payload && window.UtopiaE2EE) data = await UtopiaE2EE.decryptSignalPayload(data);
     handleSignalEvent(data);
   };
   sw.onclose = () => {
@@ -3650,8 +3913,10 @@ function handleSignalEvent(data) {
       } else {
         handleIncomingCall(data);
       }
+      if (window.UtopiaE2EE && data.caller && !data.group) UtopiaE2EE.updateCallBadge(data.caller);
       return true;
     case 'call_answer':
+      if (window.UtopiaE2EE && data.caller && !data.group) UtopiaE2EE.updateCallBadge(data.caller);
       handleCallAnswer(data);
       return true;
     case 'call_ice': {
@@ -3885,6 +4150,9 @@ async function switchChat(chatId, chatName, isDirect = null) {
         Или нажми кнопку <b>✨ Все функции</b> ниже — покажу весь список.
       </div>`);
   }
+  if (window.UtopiaE2EE && Array.isArray(list)) {
+    await Promise.all(list.map(m => UtopiaE2EE.decryptMsgObj(chatId, m)));
+  }
   list.forEach(renderMessage);
   // Чат открыт — сбрасываем красный счётчик непрочитанных
   markChatRead(chatId);
@@ -3907,11 +4175,13 @@ async function switchChat(chatId, chatName, isDirect = null) {
     scheduleWsReconnect();
   };
 
-  ws.onmessage = (e) => {
-    const data = JSON.parse(e.data);
+  ws.onmessage = async (e) => {
+    let data = JSON.parse(e.data);
+    if (data && data.enc_payload && window.UtopiaE2EE) data = await UtopiaE2EE.decryptSignalPayload(data);
     if (handleSignalEvent(data)) return;
     if (data.action === 'new_message') {
       const msgChat = data.chat_id || activeChatId;
+      if (window.UtopiaE2EE) await UtopiaE2EE.decryptMsgObj(msgChat, data);
       const fromMe = String(data.sender || '').toLowerCase() === String(currentUser || '').toLowerCase();
       if (msgChat && (!window.chatsMeta || !window.chatsMeta[msgChat])) {
         loadChats();
@@ -4123,6 +4393,7 @@ async function switchChat(chatId, chatName, isDirect = null) {
       }
     } else if (data.action === 'edited') {
       const eChat = data.chat_id || activeChatId;
+      if (window.UtopiaE2EE) await UtopiaE2EE.decryptMsgObj(eChat, data);
       if (eChat === activeChatId) {
         const msgEl = document.getElementById(`msg-${data.message_id}`);
         if (msgEl) {
@@ -4140,6 +4411,9 @@ async function switchChat(chatId, chatName, isDirect = null) {
       }
     } else if (data.action === 'pinned') {
       const cid = data.chat_id || activeChatId;
+      if (data.pinned_msg && data.pinned_msg.text && String(data.pinned_msg.text).startsWith('E2EE1:') && window.UtopiaE2EE) {
+        await UtopiaE2EE.decryptMsgObj(cid, data.pinned_msg);
+      }
       if (window.chatsMeta && window.chatsMeta[cid]) window.chatsMeta[cid].pinned_msg = data.pinned_msg || null;
       if (cid === activeChatId) renderPinnedBar(cid);
     } else if (data.action === 'chat_unread_hint') {
@@ -4147,6 +4421,9 @@ async function switchChat(chatId, chatName, isDirect = null) {
         const archived = typeof isChatArchived === 'function' && isChatArchived(data.chat_id);
         if (!archived) {
           bumpChatUnread(data.chat_id);
+          if (data.text && String(data.text).startsWith('E2EE1:') && window.UtopiaE2EE) {
+            await UtopiaE2EE.decryptMsgObj(data.chat_id, data);
+          }
           if (typeof notifyIncomingMessage === 'function') {
             notifyIncomingMessage({
               chat_id: data.chat_id,
@@ -4327,7 +4604,8 @@ function renderAvatarHtml(avatarStr, size) {
   if (avatarStr.startsWith('emoji:')) return `<span class="msg-avatar-ic" style="${st}">${escapeHtml(avatarStr.replace('emoji:', ''))}</span>`;
   if (avatarStr.startsWith('http') || avatarStr.startsWith('/') || avatarStr.startsWith('data:')) {
     const bkKey = avatarStr.startsWith('/boykisser/') ? avatarStr.replace('/boykisser/', '') : null;
-    const resolved = (bkKey && window.BK_DATA && window.BK_DATA[bkKey]) ? window.BK_DATA[bkKey] : avatarStr;
+    const resolved = (bkKey && window.BK_DATA && window.BK_DATA[bkKey]) ? window.BK_DATA[bkKey] : safeMediaUrl(avatarStr);
+    if (!resolved) return `<span class="msg-avatar-ic" style="${st}">👤</span>`;
     return `<span class="msg-avatar-ic" style="${st}"><img src="${escapeHtml(resolved)}" style="width:100%;height:100%;object-fit:cover;" alt=""></span>`;
   }
   return `<span class="msg-avatar-ic" style="${st}">${escapeHtml(avatarStr)}</span>`;
@@ -4421,13 +4699,16 @@ function renderMessage(msg) {
   let mediaHtml = '';
   if (msg.file_url) {
     const bkFileKey = msg.file_url.startsWith('/boykisser/') ? msg.file_url.replace('/boykisser/', '') : null;
-    const url = (bkFileKey && window.BK_DATA && window.BK_DATA[bkFileKey]) ? window.BK_DATA[bkFileKey] : (BACKEND_URL + msg.file_url);
-    if (msg.file_type === 'audio') {
-      mediaHtml = `<div class="voice-msg-wrap"><audio src="${escapeHtml(url)}" controls style="width:min(220px, 60vw); height:36px;"></audio><button type="button" class="voice-spd-btn" title="Скорость голосового (1x / 1.5x / 2x)" onclick="cycleVoiceMsgSpeed(this)">1×</button></div>`;
-    } else if (msg.file_type === 'image') {
-      mediaHtml = `<img src="${escapeHtml(url)}" style="max-width:100%; max-height:240px; border-radius:10px; margin-top:4px; cursor:zoom-in;" onclick="openImgLightbox('${escapeHtml(url)}')">`;
-    } else {
-      mediaHtml = `<a href="${escapeHtml(url)}" target="_blank" style="color:var(--neon-cyan); font-size:12px; margin-top:4px; display:inline-block;">📁 Скачать файл</a>`;
+    const rawUrl = (bkFileKey && window.BK_DATA && window.BK_DATA[bkFileKey]) ? window.BK_DATA[bkFileKey] : (msg.file_url.startsWith('http') ? msg.file_url : (BACKEND_URL + msg.file_url));
+    const url = safeMediaUrl(rawUrl);
+    if (url) {
+      if (msg.file_type === 'audio') {
+        mediaHtml = `<div class="voice-msg-wrap"><audio src="${escapeHtml(url)}" controls style="width:min(220px, 60vw); height:36px;"></audio><button type="button" class="voice-spd-btn" title="Скорость голосового (1x / 1.5x / 2x)" onclick="cycleVoiceMsgSpeed(this)">1×</button></div>`;
+      } else if (msg.file_type === 'image') {
+        mediaHtml = `<img src="${escapeHtml(url)}" data-lb-url="${escapeHtml(url)}" style="max-width:100%; max-height:240px; border-radius:10px; margin-top:4px; cursor:zoom-in;" onclick="openImgLightbox(this.dataset.lbUrl)">`;
+      } else {
+        mediaHtml = `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" style="color:var(--neon-cyan); font-size:12px; margin-top:4px; display:inline-block;">📁 Скачать файл</a>`;
+      }
     }
   }
 
@@ -4441,7 +4722,7 @@ function renderMessage(msg) {
     <div class="msg-text">${typeof formatChatMsgHtml === 'function' ? formatChatMsgHtml(msg.text || '') : escapeHtml(msg.text || '')}${msg.is_edited ? '<span class="msg-edited">(ред.)</span>' : ''}</div>
     ${mediaHtml}
     <div class="msg-reactions"></div>
-    <div class="msg-time">${msg.time || ''}</div>
+    <div class="msg-time">${msg._e2ee ? '<span title="Сквозное шифрование E2EE (ECDH + AES-256-GCM)" style="color:#5bffb0; margin-right:4px;">🔒</span>' : ''}${msg.time || ''}</div>
   `;
   ensureAvatarLoaded(msg.sender);
   renderReactions(el, msg.reactions || {});
@@ -5447,13 +5728,14 @@ msgInput.oninput = () => {
   }
 };
 
-function sendMsg() {
+async function sendMsg() {
     let text = msgInput.value.trim();
     if (!text && !pendingFile) return;
     if (!activeWs || activeWs.readyState !== WebSocket.OPEN) return showToast('Нет соединения с чатом', 'warning');
     if (editingMsgId) {
       if (!text) return showToast('Текст не может быть пустым');
-      activeWs.send(JSON.stringify({ action: 'edit', message_id: Number(editingMsgId), text }));
+      const encEdit = window.UtopiaE2EE ? await UtopiaE2EE.encryptForChat(activeChatId, text) : text;
+      activeWs.send(JSON.stringify({ action: 'edit', message_id: Number(editingMsgId), text: encEdit }));
       msgInput.value = '';
       sendBtn.style.display = 'none';
       clearEditMsg();
@@ -5465,8 +5747,9 @@ function sendMsg() {
     } else if (text && typeof nyaMode !== 'undefined' && nyaMode && typeof nyaifyText === 'function') {
       text = nyaifyText(text);
     }
+    const wireText = (text && window.UtopiaE2EE) ? await UtopiaE2EE.encryptForChat(activeChatId, text) : text;
     const payload = {
-      action: 'send', sender: currentUser, text: text,
+      action: 'send', sender: currentUser, text: wireText,
       time: new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})
     };
     if (document.documentElement.getAttribute('data-accent') === 'femboy' && typeof spawnFloatParticles === 'function') {
@@ -5478,7 +5761,8 @@ function sendMsg() {
     }
     if (replyTarget) {
       payload.reply_to_id = replyTarget.id;
-      payload.reply_to_text = (replyTarget.text || '').slice(0, 160);
+      const rTxt = (replyTarget.text || '').slice(0, 160);
+      payload.reply_to_text = (rTxt && window.UtopiaE2EE) ? await UtopiaE2EE.encryptForChat(activeChatId, rTxt) : rTxt;
       payload.reply_to_sender = replyTarget.sender;
     }
     activeWs.send(JSON.stringify(payload));
@@ -5968,6 +6252,7 @@ function playRemoteAudio(force) {
 }
 
 // ── Сигнализация звонка и голоса: фоновый signalWs + fallback на activeWs ──
+let _sigSendChain = Promise.resolve();
 function sendSignal(payload) {
   const sock = (signalWs && signalWs.readyState === WebSocket.OPEN)
     ? signalWs
@@ -5978,8 +6263,18 @@ function sendSignal(payload) {
     return false;
   }
   if (payload && String(payload.action || '').startsWith('call_')) callSignalWs = sock;
-  try { sock.send(JSON.stringify(payload)); return true; }
-  catch (e) { signalQueue.push(payload); return false; }
+  _sigEncryptChain(sock, payload);
+  return true;
+}
+
+function _sigEncryptChain(sock, payload) {
+  _sigSendChain = _sigSendChain.then(async () => {
+    let out = payload;
+    if (window.UtopiaE2EE && payload && !payload.group && payload.target) {
+      out = await UtopiaE2EE.encryptSignalPayload(payload);
+    }
+    try { sock.send(JSON.stringify(out)); } catch (e) { signalQueue.push(payload); }
+  }).catch(() => {});
 }
 
 function flushSignalQueue() {
@@ -8782,10 +9077,10 @@ async function viewUserSessions(nick) {
     row.innerHTML = `
       <div style="display:flex; justify-content:space-between; align-items:center;">
         <div>
-          <b>${parseDevice(s.user_agent)}</b>
-          <div style="font-size:11px; color:var(--text-dim);">IP: ${s.ip_address} · Вход: ${s.logged_in_at}</div>
+          <b>${escapeHtml(parseDevice(s.user_agent))}</b>
+          <div style="font-size:11px; color:var(--text-dim);">IP: ${escapeHtml(s.ip_address || '')} · Вход: ${escapeHtml(s.logged_in_at || '')}</div>
         </div>
-        <button class="pill-btn" style="background:var(--danger); color:#fff; padding:4px 8px; font-size:11px;" onclick="adminKillSpecificSession(${s.id}, '${nick}')">Сбросить</button>
+        <button class="pill-btn" style="background:var(--danger); color:#fff; padding:4px 8px; font-size:11px;" data-nick="${escapeHtml(nick)}" onclick="adminKillSpecificSession(${Number(s.id)}, this.dataset.nick)">Сбросить</button>
       </div>`;
     c.appendChild(row);
   });
@@ -9133,7 +9428,7 @@ async function loadAdminBans() {
           row.innerHTML = `
             <div style="display:flex; justify-content:space-between; align-items:center;">
               <b>🔇 @${escapeHtml(m.target_nick)}</b>
-              <button class="pill-btn" style="background:var(--success); color:#fff; padding:4px 8px; font-size:11px;" onclick="unmuteUser('${escapeHtml(m.target_nick)}')">🔊 Размьютить</button>
+              <button class="pill-btn" style="background:var(--success); color:#fff; padding:4px 8px; font-size:11px;" data-nick="${escapeHtml(m.target_nick)}" onclick="unmuteUser(this.dataset.nick)">🔊 Размьютить</button>
             </div>
             <div style="font-size:11px; color:var(--text-dim);">Кем: @${escapeHtml(m.muted_by || '—')} · до ${escapeHtml(m.expires_at || '—')} · ${m.duration_minutes} мин.<br>Причина: ${escapeHtml(m.reason || '—')}</div>`;
           c.appendChild(row);
@@ -9440,10 +9735,14 @@ async function loadMyTickets() {
     return;
   }
   c.innerHTML = 'Загрузка...';
-  const res = await fetch(`${BACKEND_URL}/support/tickets/my/${author}`);
+  const res = await fetch(`${BACKEND_URL}/support/tickets/my/${encodeURIComponent(author)}`);
+  if (!res.ok) {
+    c.innerHTML = '<div style="color:var(--text-dim);">Для просмотра истории обращений войдите в аккаунт.</div>';
+    return;
+  }
   const tickets = await res.json();
   c.innerHTML = '';
-  if (!tickets.length) { c.innerHTML = '<div style="color:var(--text-dim);">У вас нет тикетов</div>'; return; }
+  if (!Array.isArray(tickets) || !tickets.length) { c.innerHTML = '<div style="color:var(--text-dim);">У вас нет тикетов</div>'; return; }
   tickets.forEach(t => {
     const row = document.createElement('div');
     row.className = 'user-row';
@@ -9473,6 +9772,13 @@ document.getElementById('change-pwd-btn').onclick = () => {
       if (d.status === 'ok') {
         document.getElementById('old-pwd').value = '';
         document.getElementById('new-pwd').value = '';
+        try {
+          const sv = JSON.parse(localStorage.getItem('utopia_saved_user') || 'null');
+          if (sv && sv.nickname) {
+            sv.password = n;
+            localStorage.setItem('utopia_saved_user', JSON.stringify(sv));
+          }
+        } catch (_) {}
       }
     });
   });
@@ -11743,7 +12049,7 @@ async function openMusicModal() {
   openModal('music-modal');
   const admBtn = document.getElementById('music-admin-tab-btn');
   if (admBtn) {
-    const isAdm = (typeof isAdminUser !== 'undefined' && isAdminUser) || (typeof isSuperAdmin !== 'undefined' && isSuperAdmin);
+    const isAdm = (typeof isAdmin !== 'undefined' && isAdmin) || (typeof isAdminUser !== 'undefined' && isAdminUser) || (typeof isSuperAdmin !== 'undefined' && isSuperAdmin);
     admBtn.style.display = isAdm ? 'inline-block' : 'none';
   }
   await loadMusicTracks();
@@ -12034,8 +12340,8 @@ async function loadMusicAdminRequests() {
         <div style="font-size:11.5px; color:var(--text);">${escapeHtml(rq.note)}</div>
         <div style="font-size:10.5px; color:var(--text-dim); word-break:break-all;">${escapeHtml(rq.url)}</div>
         ${rq.status === 'pending' ? `<div style="display:flex; gap:6px; margin-top:4px;">
-          <button class="music-ctrl-btn" style="background:rgba(0,255,136,0.2);" onclick="adminApproveReq(${rq.id}, '${escapeHtml(rq.fandom)}', '${escapeHtml(rq.url)}')">✅ В плейлист</button>
-          <button class="music-ctrl-btn" style="color:var(--danger);" onclick="adminRejectReq(${rq.id})">✕ Отклонить</button>
+          <button class="music-ctrl-btn" style="background:rgba(0,255,136,0.2);" data-req-id="${Number(rq.id)}" data-fandom="${escapeHtml(rq.fandom)}" data-url="${escapeHtml(rq.url)}" onclick="adminApproveReq(Number(this.dataset.reqId), this.dataset.fandom, this.dataset.url)">✅ В плейлист</button>
+          <button class="music-ctrl-btn" style="color:var(--danger);" onclick="adminRejectReq(${Number(rq.id)})">✕ Отклонить</button>
         </div>` : ''}`;
       box.appendChild(el);
     });

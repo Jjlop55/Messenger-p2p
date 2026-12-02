@@ -3,9 +3,11 @@ import time
 import uuid
 import json
 import gzip
+import hmac
 import base64
 import atexit
 import shutil
+import secrets
 import tempfile
 import random
 import asyncio
@@ -18,7 +20,7 @@ from typing import Dict, List, Optional, Set
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -603,6 +605,7 @@ _safe_alters = [
     ("profile_game_stats", "weapons_json", "TEXT DEFAULT '[0, 7]'"),
     ("profile_game_stats", "currencies_json", "TEXT DEFAULT '{}'"),
     ("users", "fav_track", "TEXT DEFAULT ''"),
+    ("users", "e2ee_pub", "TEXT DEFAULT ''"),
 ]
 for tbl, col, ctype in _safe_alters:
     try:
@@ -733,12 +736,23 @@ def now_str() -> str:
     return datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
 
 def hash_pwd(plain: str) -> str:
-    return hashlib.sha256(plain.encode('utf-8')).hexdigest()
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac('sha256', plain.encode('utf-8'), salt.encode('ascii'), 120000).hex()
+    return f"pbkdf2$120000${salt}${digest}"
 
 def verify_pwd(plain: str, stored: str) -> bool:
-    if stored == plain:
-        return True
-    return stored == hash_pwd(plain)
+    if not stored or not plain:
+        return False
+    if stored.startswith("pbkdf2$"):
+        try:
+            _, iters_s, salt, digest = stored.split("$", 3)
+            cand = hashlib.pbkdf2_hmac('sha256', plain.encode('utf-8'), salt.encode('ascii'), int(iters_s)).hex()
+            return hmac.compare_digest(digest, cand)
+        except Exception:
+            return False
+    # Обратная совместимость со старыми SHA-256 хэшами (мигрируются при входе в /auth)
+    legacy = hashlib.sha256(plain.encode('utf-8')).hexdigest()
+    return hmac.compare_digest(stored, legacy)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1697,6 +1711,267 @@ async def _notify_admins_about_request(text: str):
     conn.commit()
 
 # ═══════════════════════════════════════════════════════════
+#  БЕЗОПАСНОСТЬ: СЕССИИ, АНТИ-СПУФИНГ, ДОСТУП К ЧАТАМ, RATE LIMIT
+# ═══════════════════════════════════════════════════════════
+
+SAFE_UPLOAD_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+    ".mp3", ".ogg", ".wav", ".m4a", ".opus",
+    ".mp4", ".webm", ".mov",
+    ".pdf", ".txt", ".zip", ".rar", ".7z", ".json",
+}
+
+_RATE_BUCKETS: Dict[str, List[float]] = {}
+_RATE_LOCK = threading.Lock()
+
+
+def _check_rate_limit(bucket: str, key: str, max_hits: int, window_sec: float) -> bool:
+    now_t = time.time()
+    rk = f"{bucket}:{key}"
+    with _RATE_LOCK:
+        arr = _RATE_BUCKETS.get(rk)
+        if arr is None:
+            _RATE_BUCKETS[rk] = [now_t]
+            return True
+        cutoff = now_t - window_sec
+        arr = [t for t in arr if t > cutoff]
+        if len(arr) >= max_hits:
+            _RATE_BUCKETS[rk] = arr
+            return False
+        arr.append(now_t)
+        _RATE_BUCKETS[rk] = arr
+        if len(_RATE_BUCKETS) > 4000:
+            _RATE_BUCKETS.clear()
+        return True
+
+
+def _resolve_session_nick(token: str) -> Optional[str]:
+    if not token:
+        return None
+    expire_stale_sessions(force=True)
+    cursor.execute(
+        "SELECT nickname FROM user_sessions WHERE session_token=? AND is_active=1 LIMIT 1",
+        (token,),
+    )
+    row = cursor.fetchone()
+    if not row or not row[0]:
+        return None
+    nick = str(row[0])
+    # Забаненный аккаунт не может пользоваться API даже со старым токеном
+    ns = now_str()
+    cursor.execute("SELECT ban_type, expires_at FROM bans WHERE LOWER(target_nick)=LOWER(?)", (nick,))
+    ban = cursor.fetchone()
+    if ban:
+        if ban[0] == "permanent" or (ban[0] == "temporary" and ban[1] and ban[1] > ns):
+            return None
+    return nick
+
+
+def _is_chat_accessible(chat_id: str, nick: str, allow_admin_view: bool = False) -> bool:
+    cid = (chat_id or "").strip()
+    n = (nick or "").strip()
+    if not cid or not n:
+        return False
+    if cid == "general":
+        return True
+    if cid.startswith("bot_"):
+        return cid.lower() == f"bot_{n}".lower()
+    if cid.startswith("dm_"):
+        cursor.execute("SELECT direct_user1, direct_user2 FROM chats WHERE id=?", (cid,))
+        r = cursor.fetchone()
+        if r and ((r[0] or "").lower() == n.lower() or (r[1] or "").lower() == n.lower()):
+            return True
+        partner = dm_partner(cid, n) if "dm_partner" in globals() else None
+        if partner:
+            return cid.lower() in (
+                f"dm_{min(n.lower(), partner.lower())}_{max(n.lower(), partner.lower())}",
+            )
+    cursor.execute("SELECT 1 FROM members WHERE chat_id=? AND LOWER(nickname)=LOWER(?)", (cid, n))
+    if cursor.fetchone():
+        return True
+    if allow_admin_view and (can_manage_everything(n) or has_perm(n, "can_view_all_chats")):
+        return True
+    return False
+
+
+_PUBLIC_EXACT_PATHS = {
+    "/", "/greenu.html", "/utopia.html", "/manifest.json", "/sw.js", "/icon.svg",
+    "/ping", "/invites/ping", "/server/monitoring", "/features", "/auth",
+    "/webrtc/ice", "/music/tracks", "/games/lobby", "/games/leaderboard",
+    "/docs", "/openapi.json", "/redoc",
+}
+_PUBLIC_PREFIXES = (
+    "/uploads/", "/boykisser/", "/user/info/", "/profile/gamestats/", "/games/stats/",
+)
+_MUSIC_PRIVATE_PATHS = {
+    "/music/request", "/music/requests", "/music/admin/add", "/music/admin/delete", "/music/admin/reject"
+}
+
+
+@app.middleware("http")
+async def security_and_auth_middleware(request: Request, call_next):
+    path = request.url.path or "/"
+    method = request.method.upper()
+
+    if method == "OPTIONS":
+        resp = await call_next(request)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    ip = request.client.host if request.client else "127.0.0.1"
+    if path == "/auth" and method == "POST":
+        if not _check_rate_limit("auth", ip, 15, 60.0):
+            return JSONResponse({"status": "error", "msg": "Слишком много попыток входа — подождите минуту."}, status_code=429)
+    elif path == "/change-password" and method == "POST":
+        if not _check_rate_limit("pwd", ip, 10, 60.0):
+            return JSONResponse({"status": "error", "msg": "Слишком много попыток смены пароля."}, status_code=429)
+    elif path == "/upload" and method == "POST":
+        if not _check_rate_limit("upload", ip, 30, 60.0):
+            return JSONResponse({"detail": "Слишком частая загрузка файлов."}, status_code=429)
+    elif path == "/support/ticket" and method == "POST":
+        if not _check_rate_limit("support", ip, 5, 300.0):
+            return JSONResponse({"status": "error", "msg": "Слишком много обращений в поддержку — подождите 5 минут."}, status_code=429)
+
+    is_music_static = path.startswith("/music/") and path not in _MUSIC_PRIVATE_PATHS
+    is_public = (path in _PUBLIC_EXACT_PATHS) or is_music_static or any(path.startswith(p) for p in _PUBLIC_PREFIXES)
+
+    # Кэшируем JSON тело для проверки актора (также используется в /support/ticket при наличии токена)
+    body_json = None
+    if method in ("POST", "PUT", "DELETE", "PATCH") and path not in ("/upload", "/admin/db/restore", "/auth"):
+        try:
+            raw_body = await request.body()
+            if raw_body and raw_body.lstrip().startswith(b"{"):
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    body_json = parsed
+        except Exception:
+            body_json = None
+
+    token = (
+        request.headers.get("X-Session-Token")
+        or request.query_params.get("token")
+        or request.query_params.get("session_token")
+        or (body_json.get("session_token") if isinstance(body_json, dict) else "")
+        or ""
+    ).strip()
+
+    # /support/ticket может вызываться забаненным с экрана входа (без токена), но если токен передан — проверяем актора
+    if path == "/support/ticket" and method == "POST":
+        if token:
+            session_nick = _resolve_session_nick(token)
+            if not session_nick:
+                return JSONResponse({"status": "error", "detail": "Недействительная сессия"}, status_code=401)
+            if isinstance(body_json, dict):
+                fu = str(body_json.get("from_user") or "").strip()
+                if fu and fu.lower() != session_nick.lower():
+                    return JSONResponse({"status": "error", "detail": "Подмена отправителя тикета запрещена"}, status_code=403)
+        is_public = True
+
+    if not is_public:
+        session_nick = _resolve_session_nick(token)
+        if not session_nick:
+            return JSONResponse({"status": "error", "detail": "Требуется авторизация (недействительная сессия)"}, status_code=401)
+
+        hdr_user = (request.headers.get("X-Session-User") or "").strip()
+        if hdr_user and hdr_user.lower() != session_nick.lower():
+            return JSONResponse({"status": "error", "detail": "Подмена пользователя запрещена"}, status_code=403)
+
+        # Проверка всех акторских полей в query/JSON — чужой ник вместо своего подставить нельзя
+        actor_candidates = []
+        for qk in ("admin", "by", "user"):
+            qv = (request.query_params.get(qk) or "").strip()
+            if qv:
+                actor_candidates.append(qv)
+        if not path.startswith(("/admin/", "/members/", "/support/", "/friends/")):
+            qn = (request.query_params.get("nickname") or "").strip()
+            if qn:
+                actor_candidates.append(qn)
+        if isinstance(body_json, dict):
+            for bk in ("admin", "admin_nick", "by", "user", "from_user", "current_nickname", "created_by", "requested_by", "nickname"):
+                bv = str(body_json.get(bk) or "").strip()
+                if bv:
+                    actor_candidates.append(bv)
+            if path == "/direct-chat":
+                fu = str(body_json.get("from_user") or "").strip()
+                if fu and fu.lower() != session_nick.lower():
+                    return JSONResponse({"status": "error", "detail": "Подмена отправителя переписки запрещена"}, status_code=403)
+            if path == "/chats/rename":
+                rcid = str(body_json.get("chat_id") or "").strip()
+                if not rcid or not _is_chat_accessible(rcid, session_nick, allow_admin_view=False):
+                    return JSONResponse({"status": "error", "detail": "Нет доступа к переименованию этого чата"}, status_code=403)
+
+        for cand in actor_candidates:
+            if cand.lower() != session_nick.lower():
+                return JSONResponse({"status": "error", "detail": "Запрещена подмена пользователя"}, status_code=403)
+
+        # Личные path-маршруты: читать/менять можно только своё (с учётом метода и подпутей)
+        if path == "/chats/rename":
+            pass
+        elif path.startswith("/chats/"):
+            rest = path[len("/chats/"):]
+            tail = rest.split("/")[0]
+            if "/" in rest or method == "DELETE":
+                # /chats/{chat_id}/read, /chats/{chat_id}/clear, DELETE /chats/{chat_id}
+                if not _is_chat_accessible(tail, session_nick, allow_admin_view=False):
+                    if not (method == "DELETE" and can_manage_everything(session_nick)):
+                        return JSONResponse({"status": "error", "detail": "Нет доступа к этому чату"}, status_code=403)
+            elif method == "GET" and tail and tail.lower() != session_nick.lower():
+                return JSONResponse({"status": "error", "detail": "Нет доступа к чужому списку чатов"}, status_code=403)
+        elif path.startswith("/friends/") and path != "/friends/action":
+            tail = path[len("/friends/"):].split("/")[0]
+            if method == "GET" and tail and tail.lower() != session_nick.lower():
+                return JSONResponse({"status": "error", "detail": "Нет доступа к чужому списку друзей"}, status_code=403)
+        else:
+            for prefix in ("/invites/", "/user/settings/", "/support/tickets/my/", "/sessions/my/", "/economy/state/"):
+                if path.startswith(prefix):
+                    tail = path[len(prefix):].split("/")[0]
+                    if tail and tail.lower() != session_nick.lower():
+                        return JSONResponse({"status": "error", "detail": "Нет доступа к данным другого пользователя"}, status_code=403)
+                    break
+
+        if path.startswith("/messages/"):
+            cid = path[len("/messages/"):].split("/")[0]
+            if not _is_chat_accessible(cid, session_nick, allow_admin_view=True):
+                return JSONResponse({"status": "error", "detail": "Нет доступа к сообщениям этого чата"}, status_code=403)
+        elif path.startswith("/members/"):
+            cid = path[len("/members/"):].split("/")[0]
+            if not _is_chat_accessible(cid, session_nick, allow_admin_view=True):
+                return JSONResponse({"status": "error", "detail": "Нет доступа к участникам этого чата"}, status_code=403)
+        elif path.startswith("/voice/"):
+            cid = path[len("/voice/"):].split("/")[0]
+            if not (cid == "__all__" and path.endswith("/leave")):
+                if not _is_chat_accessible(cid, session_nick, allow_admin_view=False):
+                    return JSONResponse({"status": "error", "detail": "Нет доступа к голосовому каналу этого чата"}, status_code=403)
+
+        # Проверка админских и саппортских роутов с аккуратным JSON 403 при отказе
+        try:
+            if path == "/admin/set-perms":
+                if not (can_manage_everything(session_nick) or is_assistant(session_nick) or has_perm(session_nick, "can_grant_admins")):
+                    return JSONResponse({"status": "error", "detail": "Нет прав на управление правами"}, status_code=403)
+            elif path.startswith("/admin/"):
+                require_admin(session_nick)
+            elif path in ("/music/requests", "/music/admin/add", "/music/admin/delete", "/music/admin/reject"):
+                _check_music_admin(session_nick)
+            elif path in ("/support/tickets/all", "/support/reply", "/support/delete", "/support/close"):
+                if not _is_support_staff(session_nick):
+                    return JSONResponse({"status": "error", "detail": "Нет прав поддержки"}, status_code=403)
+            elif path in ("/support/perm-requests", "/support/perm-decision"):
+                if not (is_super(session_nick) or is_assistant(session_nick)):
+                    return JSONResponse({"status": "error", "detail": "Только Главный Администратор"}, status_code=403)
+        except HTTPException as he:
+            return JSONResponse({"status": "error", "detail": he.detail}, status_code=he.status_code)
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if path.startswith("/uploads/"):
+        response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        if path.lower().endswith(".bin"):
+            response.headers["Content-Disposition"] = "attachment"
+    return response
+
+
+# ═══════════════════════════════════════════════════════════
 #  МАРШРУТЫ
 # ═══════════════════════════════════════════════════════════
 
@@ -1870,7 +2145,9 @@ async def auth_user(data: AuthData, request: Request):
         }
 
 @app.post("/change-password")
-def change_password(data: PwdChangeData):
+def change_password(data: PwdChangeData, request: Request):
+    if len((data.new_password or "").strip()) < 3:
+        return {"status": "error", "msg": "Новый пароль должен быть от 3 символов!"}
     cursor.execute("SELECT password, last_pwd_change FROM users WHERE LOWER(nickname)=LOWER(?)", (data.nickname,))
     row = cursor.fetchone()
     if not row or not verify_pwd(data.old_password, row[0]):
@@ -1884,6 +2161,13 @@ def change_password(data: PwdChangeData):
     ns = now_str()
     hashed = hash_pwd(data.new_password)
     cursor.execute("UPDATE users SET password=?, last_pwd_change=? WHERE LOWER(nickname)=LOWER(?)", (hashed, ns, data.nickname))
+    # Сбрасываем другие старые устройства после смены пароля
+    cur_tok = (request.headers.get("X-Session-Token") or "").strip()
+    if cur_tok:
+        cursor.execute(
+            "UPDATE user_sessions SET is_active=0, end_reason='manual' WHERE LOWER(nickname)=LOWER(?) AND session_token<>?",
+            (data.nickname, cur_tok),
+        )
     conn.commit()
     return {"status": "ok", "msg": "Пароль успешно обновлён!"}
 
@@ -1908,6 +2192,8 @@ async def update_profile(data: ProfileUpdateData):
             return {"status": "error", "msg": "Юзернейм должен быть от 3 символов!"}
         if len(new_nick) > 8:
             return {"status": "error", "msg": "Юзернейм должен быть не длиннее 8 символов!"}
+        if is_deleted_nick(new_nick) or new_nick.lower() in ("система", "system"):
+            return {"status": "error", "msg": "Этот ник заблокирован или зарезервирован системой!"}
 
         last_change = user[1]
         if last_change:
@@ -1947,7 +2233,16 @@ async def update_profile(data: ProfileUpdateData):
 
     target_nick = new_nick if new_nick != real_current else real_current
     if data.avatar_url is not None:
-        cursor.execute("UPDATE users SET avatar_url=? WHERE nickname=?", (data.avatar_url, target_nick))
+        av = (data.avatar_url or "").strip()[:2048]
+        low_av = av.lower()
+        allowed_av = (
+            av == ""
+            or low_av.startswith(("emoji:", "/uploads/", "/boykisser/", "http://", "https://"))
+            or (low_av.startswith("data:image/") and not low_av.startswith("data:image/svg"))
+        )
+        if not allowed_av:
+            return {"status": "error", "msg": "Недопустимая ссылка или формат аватарки!"}
+        cursor.execute("UPDATE users SET avatar_url=? WHERE nickname=?", (av, target_nick))
     if data.bio is not None:
         words = data.bio.strip().split()
         if len(words) > 45:
@@ -2375,6 +2670,7 @@ def get_user_chats(nickname: str):
             "members_count": mcount,
             "direct_user1": u1 or "",
             "direct_user2": u2 or "",
+            "partner": (partner or "") if is_dir else "",
             "unread": unread,
         })
     chats.sort(key=lambda x: 0 if x["id"] == "general" else 1)
@@ -2409,24 +2705,29 @@ def list_features():
 
 @app.post("/chats")
 async def create_custom_chat(data: ChatCreateData):
+    cid = (data.id or "").strip()
+    if not cid or cid == "general" or cid.startswith(("dm_", "bot_")):
+        return {"status": "error", "msg": "Недопустимый идентификатор чата"}
+    cursor.execute("SELECT created_by FROM chats WHERE id=?", (cid,))
+    if cursor.fetchone():
+        return {"status": "error", "msg": "Чат с таким ID уже существует!"}
     ctype = data.chat_type if data.chat_type in ("group", "channel", "voice") else "group"
     ch_kind = "voice" if (ctype == "voice" or data.channel_kind == "voice") else "text"
     topic = " ".join((data.topic or "").split())[:120]
     srv = " ".join((data.server_name or "").split())[:40]
     # Создатель группы сразу становится её владельцем
     cursor.execute(
-        "INSERT OR IGNORE INTO chats (id, name, created_by, is_direct, owner, chat_type, topic, server_name, channel_kind) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)",
-        (data.id, data.name, data.created_by, data.created_by, ctype, topic, srv, ch_kind))
+        "INSERT INTO chats (id, name, created_by, is_direct, owner, chat_type, topic, server_name, channel_kind) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)",
+        (cid, data.name, data.created_by, data.created_by, ctype, topic, srv, ch_kind))
     cursor.execute("INSERT OR IGNORE INTO members (chat_id, nickname, role) VALUES (?, ?, 'owner')",
-                   (data.id, data.created_by))
-    # Если чат уже был (дубль id) — нового владельца не перетираем
+                   (cid, data.created_by))
     conn.commit()
     # Новый чат видят ВСЕ пользователи на сайте, а не только создатель
     # (для звонковой группы silent=True — она не должна мелькать в общем списке)
     if not data.silent:
         await manager.broadcast_all({
             "action": "chat_created",
-            "id": data.id,
+            "id": cid,
             "name": data.name,
             "chat_type": ctype,
             "channel_kind": ch_kind,
@@ -2735,7 +3036,8 @@ async def upload_file(request: Request, filename: str = "file.bin"):
         raise HTTPException(status_code=413, detail="Файл превышает 10 МБ!")
 
     _, ext = os.path.splitext(os.path.basename(filename or ""))
-    if not (1 <= len(ext) <= 10) or not ext[1:].isalnum():
+    ext = ext.lower()
+    if ext not in SAFE_UPLOAD_EXTS:
         ext = ".bin"
     unique_name = f"{uuid.uuid4().hex}{ext}"
     path = os.path.join(UPLOAD_DIR, unique_name)
@@ -2861,17 +3163,20 @@ async def terminate_all_sessions(data: TerminateAllSessionsData):
     return {"status": "ok", "msg": "Другие устройства отключены!"}
 
 @app.get("/user/info/{nickname}")
-def get_user_info(nickname: str, by: str = ""):
+def get_user_info(nickname: str, request: Request, by: str = ""):
     cursor.execute("""SELECT nickname, avatar_url, bio, last_login, is_owner, is_admin, is_superadmin, COALESCE(fav_track, '')
                       FROM users WHERE LOWER(nickname)=LOWER(?)""", (nickname,))
     u = cursor.fetchone()
     if not u: return {"status": "error"}
     me = u[0]
     by = (by or "").strip()
+    tok = (request.headers.get("X-Session-Token") or request.query_params.get("token") or "").strip()
+    auth_nick = _resolve_session_nick(tok) if tok else None
+    is_verified_viewer = bool(by and auth_nick and auth_nick.lower() == by.lower())
 
-    # Статус дружбы «кто смотрит» ↔ «кого смотрят»
+    # Статус дружбы и dm_chat_id отдаём только подтверждённому авторизованному зрителю `by`
     friend_status = "none"
-    if by and by.lower() != me.lower():
+    if is_verified_viewer and by.lower() != me.lower():
         cursor.execute("""
             SELECT status, user1 FROM friends
             WHERE (LOWER(user1)=LOWER(?) AND LOWER(user2)=LOWER(?))
@@ -2884,9 +3189,8 @@ def get_user_info(nickname: str, by: str = ""):
             else:
                 friend_status = "outgoing" if (row[1] or "").lower() == by.lower() else "incoming"
 
-    # Лесенка: есть ли уже личный чат с этим человеком
     dm_id = None
-    if by and by.lower() != me.lower():
+    if is_verified_viewer and by.lower() != me.lower():
         cursor.execute("""
             SELECT id FROM chats WHERE is_direct=1 AND (
                 (LOWER(direct_user1)=LOWER(?) AND LOWER(direct_user2)=LOWER(?)) OR
@@ -3058,6 +3362,8 @@ async def admin_kill_session(data: TerminateSessionData):
     cursor.execute("SELECT nickname FROM user_sessions WHERE id=?", (data.target_session_id,))
     target = cursor.fetchone()
     if target:
+        if is_super(target[0]) and target[0].lower() != data.nickname.strip().lower():
+            return {"status": "error", "msg": "Нельзя отключить сессию Главного Администратора!"}
         cursor.execute("UPDATE user_sessions SET is_active=0, end_reason='manual' WHERE id=?", (data.target_session_id,))
         conn.commit()
         # Мгновенно рвём все его вкладки + вход блокируется на 30 секунд
@@ -3152,7 +3458,7 @@ async def ban_user(data: BanData):
         exp = (datetime.utcnow() + timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
         cursor.execute("""INSERT INTO ban_requests
             (target_nick, requested_by, reason, ban_type, duration_hours, expires_at)
-            VALUES (?,?,?,?,?,?,?)""",
+            VALUES (?,?,?,?,?,?)""",
             (data.target_nick, data.admin_nick, data.reason, data.ban_type or 'permanent',
              float(data.duration_hours or 0), exp))
         conn.commit()
@@ -3251,9 +3557,11 @@ async def mute_user(data: MuteData):
     # Строгая проверка права: без can_mute_users мьютить нельзя (супер/помощник — можно)
     if not has_perm(data.admin_nick, "can_mute_users"):
         return {"status": "error", "msg": "Нет права «Заглушение (мьют)» — его должен выдать Главный Администратор!"}
-    # Нельзя замутить самого себя
+    # Нельзя замутить самого себя или Главного Администратора
     if data.admin_nick.strip().lower() == data.target_nick.strip().lower():
         return {"status": "error", "msg": "Нельзя замутить самого себя!"}
+    if is_super(data.target_nick):
+        return {"status": "error", "msg": "Нельзя замутить Главного Администратора!"}
     # Обычный админ: мут максимум 5 часов (300 мин), без продления.
     # Супер и помощник — без лимитов.
     sup = is_super(data.admin_nick) or is_assistant(data.admin_nick)
@@ -5073,21 +5381,27 @@ async def _handle_signal_message(websocket: WebSocket, nickname: str, data: dict
         target = (data.get("target") or "").strip()
         # Отправитель строго из проверенного сокета — подделать чужой ник нельзя
         data["caller"] = nickname
-        if action == "call_reaction":
-            emoji = str(data.get("emoji") or "").strip()[:12]
-            if not emoji:
-                return
-            data["emoji"] = emoji
-        elif action == "call_chat":
-            text = str(data.get("text") or "").strip()[:500]
-            if not text:
-                return
-            data["text"] = text
-        elif action == "call_sfx":
-            sfx_id = str(data.get("sfx") or "").strip()
-            if sfx_id not in CALL_SFX_IDS:
-                return
-            data["sfx"] = sfx_id
+        if target and target.lower() == nickname.lower() and action != "call_sync_stop":
+            return
+        has_enc = bool(str(data.get("enc_payload") or "").strip())
+        if "enc_payload" in data and len(str(data.get("enc_payload") or "")) > 65536:
+            return
+        if not has_enc:
+            if action == "call_reaction":
+                emoji = str(data.get("emoji") or "").strip()[:12]
+                if not emoji:
+                    return
+                data["emoji"] = emoji
+            elif action == "call_chat":
+                text = str(data.get("text") or "").strip()[:500]
+                if not text:
+                    return
+                data["text"] = text
+            elif action == "call_sfx":
+                sfx_id = str(data.get("sfx") or "").strip()
+                if sfx_id not in CALL_SFX_IDS:
+                    return
+                data["sfx"] = sfx_id
         if action in ("call_answer", "call_reject", "call_end"):
             # Останавливаем входящий звонок на остальных открытых вкладках/устройствах этого юзера
             await manager.send_signal_to_user(
@@ -5107,7 +5421,7 @@ async def _handle_signal_message(websocket: WebSocket, nickname: str, data: dict
 
     if action == "voice_join":
         cid = (data.get("chat_id") or "").strip()
-        if not cid:
+        if not cid or not _is_chat_accessible(cid, nickname, allow_admin_view=False):
             return
         await _leave_all_voice_rooms_for(nickname, except_chat_id=cid)
         peers = _voice_rooms.setdefault(cid, [])
@@ -5190,7 +5504,7 @@ async def signal_websocket(websocket: WebSocket, nickname: str):
             if action == "ping":
                 tok = data.get("session_token") or token
                 if tok:
-                    cursor.execute("UPDATE user_sessions SET last_active=?, is_active=1 WHERE LOWER(nickname)=LOWER(?) AND session_token=?",
+                    cursor.execute("UPDATE user_sessions SET last_active=? WHERE LOWER(nickname)=LOWER(?) AND session_token=? AND is_active=1",
                                    (now_str(), nickname, tok))
                     conn.commit()
                 await websocket.send_json({"action": "pong"})
@@ -5219,6 +5533,10 @@ async def websocket_endpoint(websocket: WebSocket, chat_id: str, nickname: str):
         await websocket.close(code=4401)
         return
     nickname = _canonical_nick(nickname)
+    if not _is_chat_accessible(chat_id, nickname, allow_admin_view=False):
+        await websocket.accept()
+        await websocket.close(code=4403)
+        return
     await manager.connect(chat_id, websocket, nickname)
     try:
         while True:
@@ -5226,10 +5544,10 @@ async def websocket_endpoint(websocket: WebSocket, chat_id: str, nickname: str):
             action = data.get("action", "send")
 
             if action == "ping":
-                token = data.get("session_token")
-                if token:
-                    cursor.execute("UPDATE user_sessions SET last_active=?, is_active=1 WHERE LOWER(nickname)=LOWER(?) AND session_token=?",
-                                   (now_str(), nickname, token))
+                tok = data.get("session_token")
+                if tok:
+                    cursor.execute("UPDATE user_sessions SET last_active=? WHERE LOWER(nickname)=LOWER(?) AND session_token=? AND is_active=1",
+                                   (now_str(), nickname, tok))
                     conn.commit()
                 await websocket.send_json({"action": "pong"})
 
@@ -5259,8 +5577,11 @@ async def websocket_endpoint(websocket: WebSocket, chat_id: str, nickname: str):
                 # Мьют: замьюченный не может писать никуда — ни в ЛС, ни в группы
                 mu = mute_info(nickname)
                 if mu:
-                    if data.get("file_url"):
-                        delete_upload_file(data.get("file_url"))
+                    furl = data.get("file_url")
+                    if furl:
+                        cursor.execute("SELECT 1 FROM messages WHERE file_url=? LIMIT 1", (furl,))
+                        if not cursor.fetchone():
+                            delete_upload_file(furl)
                     await websocket.send_json({
                         "action": "error",
                         "msg": (f"🔇 Вы замучены на {mu['minutes']} мин. по правилам"
@@ -5338,6 +5659,10 @@ async def websocket_endpoint(websocket: WebSocket, chat_id: str, nickname: str):
                         mid = int(data.get("message_id"))
                     except (TypeError, ValueError):
                         continue
+                    cursor.execute("SELECT chat_id FROM messages WHERE id=?", (mid,))
+                    mrow = cursor.fetchone()
+                    if not mrow or (mrow[0] or "") != chat_id:
+                        continue
                     cursor.execute("UPDATE chats SET pinned_msg_id=? WHERE id=?", (mid, chat_id))
                     conn.commit()
                     await manager.broadcast_chat_event(chat_id, {
@@ -5354,6 +5679,10 @@ async def websocket_endpoint(websocket: WebSocket, chat_id: str, nickname: str):
                 except (TypeError, ValueError):
                     mid = None
                 if mid and emoji:
+                    cursor.execute("SELECT chat_id FROM messages WHERE id=?", (mid,))
+                    mrow = cursor.fetchone()
+                    if not mrow or (mrow[0] or "") != chat_id:
+                        continue
                     # У одного пользователя на сообщение — одна реакция (как в Телеграме)
                     cursor.execute("DELETE FROM message_reactions WHERE message_id=? AND LOWER(nickname)=LOWER(?)",
                                    (mid, nickname))
@@ -5478,7 +5807,7 @@ def get_music_tracks():
 async def submit_music_request(data: dict):
     nick = (data.get("nickname") or "").strip()
     fandom = (data.get("fandom") or "gamer").strip().lower()
-    if fandom not in ("gamer", "femboy", "chill"):
+    if fandom not in ("gamer", "femboy", "chill", "vibecoder"):
         fandom = "gamer"
     url = (data.get("url") or "").strip()
     note = (data.get("note") or "").strip()
@@ -5541,7 +5870,7 @@ async def admin_add_music_track(data: dict):
     admin = (data.get("admin") or "").strip()
     _check_music_admin(admin)
     fandom = (data.get("fandom") or "gamer").strip().lower()
-    if fandom not in ("gamer", "femboy", "chill"):
+    if fandom not in ("gamer", "femboy", "chill", "vibecoder"):
         fandom = "gamer"
     title = (data.get("title") or "").strip()[:120]
     artist = (data.get("artist") or "").strip()[:80]
@@ -5549,6 +5878,8 @@ async def admin_add_music_track(data: dict):
     req_id = data.get("request_id")
     if not title or not url:
         raise HTTPException(status_code=400, detail="Укажите название трека и ссылку")
+    if not (url.startswith("http://") or url.startswith("https://") or url.startswith("/")):
+        raise HTTPException(status_code=400, detail="Недопустимая ссылка на трек")
     cursor.execute(
         "INSERT INTO music_tracks (fandom, title, artist, url, added_by) VALUES (?, ?, ?, ?, ?)",
         (fandom, title, artist, url, admin),
@@ -5617,6 +5948,65 @@ def serve_utopia():
     if os.path.isfile(path):
         return FileResponse(path)
     raise HTTPException(status_code=404, detail="utopia.html not found")
+
+
+@app.post("/e2ee/key")
+async def save_e2ee_public_key(request: Request, data: dict):
+    token = (request.headers.get("X-Session-Token") or data.get("session_token") or "").strip()
+    nick = _resolve_session_nick(token)
+    if not nick:
+        raise HTTPException(status_code=401, detail="Требуется авторизация")
+    pub = str(data.get("e2ee_pub") or "").strip()
+    if not pub or len(pub) > 1024:
+        raise HTTPException(status_code=400, detail="Некорректный публичный ключ E2EE")
+    try:
+        parsed = json.loads(pub)
+        if (not isinstance(parsed, dict)
+                or parsed.get("kty") != "EC"
+                or parsed.get("crv") != "P-256"
+                or not isinstance(parsed.get("x"), str)
+                or not isinstance(parsed.get("y"), str)
+                or len(parsed["x"]) > 128 or len(parsed["y"]) > 128):
+            raise ValueError("bad jwk")
+        clean_pub = json.dumps({"kty": "EC", "crv": "P-256", "x": parsed["x"], "y": parsed["y"]}, separators=(",", ":"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Поддерживается только ECDH P-256 JWK")
+    cursor.execute("UPDATE users SET e2ee_pub=? WHERE LOWER(nickname)=LOWER(?)", (clean_pub, nick))
+    conn.commit()
+    return {"status": "ok"}
+
+
+@app.get("/e2ee/key/{nickname}")
+def get_e2ee_public_key(nickname: str):
+    cursor.execute("SELECT nickname, e2ee_pub FROM users WHERE LOWER(nickname)=LOWER(?)", (nickname,))
+    row = cursor.fetchone()
+    if not row:
+        return {"status": "error", "msg": "Пользователь не найден"}
+    return {"status": "ok", "nickname": row[0], "e2ee_pub": row[1] or ""}
+
+
+@app.get("/manifest.json")
+def serve_manifest():
+    path = os.path.join(BASE_DIR, "manifest.json")
+    if os.path.isfile(path):
+        return FileResponse(path, media_type="application/manifest+json")
+    raise HTTPException(status_code=404, detail="manifest.json not found")
+
+
+@app.get("/sw.js")
+def serve_sw():
+    path = os.path.join(BASE_DIR, "sw.js")
+    if os.path.isfile(path):
+        return FileResponse(path, media_type="application/javascript")
+    raise HTTPException(status_code=404, detail="sw.js not found")
+
+
+@app.get("/icon.svg")
+def serve_icon():
+    path = os.path.join(BASE_DIR, "icon.svg")
+    if os.path.isfile(path):
+        return FileResponse(path, media_type="image/svg+xml")
+    raise HTTPException(status_code=404, detail="icon.svg not found")
 
 
 if __name__ == "__main__":
