@@ -918,6 +918,13 @@
       backdrop-filter: blur(14px); z-index: 12;
     }
     #music-mini-bar.active { display: flex; }
+    .music-eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; flex: none; }
+    .music-eq span { width: 3px; height: 4px; border-radius: 2px; background: var(--neon-cyan); transition: height .15s; }
+    #music-mini-bar.playing .music-eq span:nth-child(1) { animation: eqBar 0.7s ease-in-out infinite alternate; }
+    #music-mini-bar.playing .music-eq span:nth-child(2) { animation: eqBar 0.5s ease-in-out 0.15s infinite alternate; }
+    #music-mini-bar.playing .music-eq span:nth-child(3) { animation: eqBar 0.8s ease-in-out 0.3s infinite alternate; }
+    #music-mini-bar.playing .music-eq span:nth-child(4) { animation: eqBar 0.6s ease-in-out 0.1s infinite alternate; }
+    @keyframes eqBar { 0% { height: 3px; opacity: 0.55; } 100% { height: 14px; opacity: 1; } }
     .music-mini-info { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 160px; }
     .music-mini-title { font-size: 12px; font-weight: 700; color: var(--neon-cyan); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .music-mini-ctrls { display: flex; align-items: center; gap: 5px; flex: none; }
@@ -1288,7 +1295,10 @@
       <button class="discord-tab-btn" id="music-admin-tab-btn" data-mtab="admin" style="display:none;" onclick="switchMusicTab('admin')">⚡ Админ</button>
     </div>
     <div id="music-fandom-banner" style="font-size:12px; color:var(--text-dim); padding:8px 11px; border-radius:11px; background:rgba(255,255,255,0.04); border:var(--glass-border);"></div>
-    <input type="text" id="music-search-input" class="modal-input" style="padding:7px 11px; font-size:12.5px; display:none;" placeholder="🔍 Найти трек или исполнителя..." oninput="renderMusicList(musicCurrentTab)">
+    <div style="display:flex; gap:6px; align-items:center;">
+      <input type="text" id="music-search-input" class="modal-input" style="padding:7px 11px; font-size:12.5px; display:none; flex:1;" placeholder="🔍 Найти трек или исполнителя..." oninput="renderMusicList(musicCurrentTab)">
+      <button type="button" id="music-random-btn" class="pill-btn" style="flex:none; padding:7px 11px; font-size:12px;" onclick="playRandomMusicFromTab()" title="Включить случайный трек из раздела">🎲 Рандом</button>
+    </div>
     <div id="music-pane-list" style="display:flex; flex-direction:column; gap:7px; max-height:300px; overflow-y:auto;"></div>
 
     <div id="music-pane-suggest" style="display:none; flex-direction:column; gap:10px;">
@@ -1465,6 +1475,7 @@
     <div id="music-mini-bar">
       <div class="music-mini-info">
         <span id="music-mini-badge">🎵</span>
+        <span class="music-eq" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
         <span class="music-mini-title" id="music-mini-title">Трек не выбран</span>
       </div>
       <div class="music-seek-wrap">
@@ -11731,7 +11742,10 @@ async function loadMusicTracks() {
   try {
     const r = await fetch(`${BACKEND_URL}/music/tracks`);
     const d = await r.json();
-    if (d && d.status === 'ok') musicTracksCache = d.tracks || [];
+    if (d && d.status === 'ok') {
+      musicTracksCache = d.tracks || [];
+      updateMusicTabCounts();
+    }
   } catch (_) {}
 }
 
@@ -11770,6 +11784,16 @@ function switchMusicTab(tab) {
     banner.style.display = 'none';
     if (tab === 'admin') loadMusicAdminRequests();
   }
+}
+
+function updateMusicTabCounts() {
+  const labels = { gamer: '🎮 Геймеры', femboy: '🎀 Фембои', chill: '🌌 Загадочная', vibecoder: '💻 Вайбкодерам' };
+  Object.keys(labels).forEach(k => {
+    const btn = document.querySelector(`#music-tabs [data-mtab="${k}"]`);
+    if (!btn) return;
+    const cnt = musicTracksCache.filter(t => t.fandom === k).length;
+    btn.textContent = cnt ? `${labels[k]} (${cnt})` : labels[k];
+  });
 }
 
 function renderMusicList(fandom) {
@@ -11827,13 +11851,23 @@ function startCurrentMusicTrack() {
   au.playbackRate = MUSIC_SPEEDS[musicSpeedIdx];
   au.loop = musicLoop;
   au.play().then(() => {
+    bar.classList.add('playing');
     document.getElementById('music-play-btn').textContent = '⏸';
   }).catch(() => {
+    bar.classList.remove('playing');
     document.getElementById('music-play-btn').textContent = '▶';
     showToast('Ссылка не является прямым аудио-потоком — открываю в новой вкладке', 'warning');
     window.open(tr.url, '_blank');
   });
   if (musicCurrentTab === 'gamer' || musicCurrentTab === 'femboy' || musicCurrentTab === 'chill' || musicCurrentTab === 'vibecoder') renderMusicList(musicCurrentTab);
+}
+
+function playRandomMusicFromTab() {
+  const pool = musicTracksCache.filter(t => t.fandom === musicCurrentTab);
+  const list = pool.length ? pool : musicTracksCache;
+  if (!list.length) { showToast('Треков пока нет', 'warning'); return; }
+  const idx = Math.floor(Math.random() * list.length);
+  playMusicFromList(list, idx);
 }
 
 function musicTogglePlay() {

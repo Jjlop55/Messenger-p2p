@@ -655,6 +655,13 @@ DEFAULT_MUSIC_SEED = [
     ("femboy", "ALL MY FELLAS", "Frizk", "/music/frizk_all_my_fellas.mp3"),
     ("femboy", "Не Фурри", "The Paws Element, t2x2", "/music/t2x2_ne_furry.mp3"),
     ("vibecoder", "Нейронка", "Ksenon", "/music/ksenon_neironka.mp3"),
+    ("vibecoder", "Acid Rain", "Lorn", "/music/lorn_acid_rain.mp3"),
+    ("gamer", "Close Eyes", "DVRST", "/music/dvrst_close_eyes.mp3"),
+    ("femboy", "My Ordinary Life", "The Living Tombstone", "/music/living_tombstone_my_ordinary_life.mp3"),
+    ("chill", "Resonance", "HOME", "/music/home_resonance.mp3"),
+    ("chill", "snowfall", "Øneheart & reidenshi", "/music/oneheart_reidenshi_snowfall.mp3"),
+    ("chill", "After Dark", "Mr.Kitty", "/music/mrkitty_after_dark.mp3"),
+    ("chill", "Visitor", "plenka", "/music/plenka_visitor.mp3"),
 ]
 for _f, _t, _a, _u in DEFAULT_MUSIC_SEED:
     cursor.execute("SELECT 1 FROM music_tracks WHERE url=? LIMIT 1", (_u,))
