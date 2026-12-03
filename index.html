@@ -1089,29 +1089,28 @@
     .utp-poll-q { font-size: 13px; font-weight: 800; color: var(--neon-cyan); margin-bottom: 6px; }
     .utp-poll-opt { font-size: 12px; padding: 3px 0; color: #f4f7ff; }
     .utp-poll-hint { font-size: 10.5px; color: var(--text-dim); margin-top: 5px; }
-    /* Пасхалка: рандомный поцелуй фембойчика */
-    #femboy-kiss-easter {
-      position: fixed; z-index: 950; width: 34px; height: 34px; border-radius: 50%;
-      border: 1.5px solid rgba(255, 119, 200, 0.7);
-      background: rgba(24, 12, 34, 0.82);
-      box-shadow: 0 4px 14px rgba(255, 119, 200, 0.35);
-      cursor: pointer; display: none; align-items: center; justify-content: center;
-      overflow: hidden; opacity: 0.82; transition: transform .18s ease, opacity .18s ease;
-      padding: 0;
+    /* Секретная красная кнопка в настройках и оверлей поцелуя фембойчика */
+    #secret-red-btn {
+      background: linear-gradient(180deg, #ff3b5c 0%, #c80e2e 100%) !important;
+      color: #fff !important; font-weight: 800; letter-spacing: 0.4px;
+      border: 2px solid #ff8aa0 !important;
+      box-shadow: 0 5px 0 #7a061b, 0 8px 22px rgba(255, 30, 70, 0.55);
+      text-transform: uppercase;
+      transition: transform .1s ease, box-shadow .1s ease, filter .15s ease;
     }
-    #femboy-kiss-easter:hover { opacity: 1; transform: scale(1.18) rotate(-6deg); }
-    #femboy-kiss-easter img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 50%; }
+    #secret-red-btn:hover { filter: brightness(1.1); }
+    #secret-red-btn:active { transform: translateY(3px); box-shadow: 0 2px 0 #7a061b, 0 4px 12px rgba(255, 30, 70, 0.5); }
     #femboy-kiss-overlay {
       position: fixed; inset: 0; z-index: 99999; display: none;
-      align-items: center; justify-content: center; flex-direction: column; gap: 12px;
-      background: radial-gradient(circle, rgba(255, 119, 200, 0.28) 0%, rgba(10, 6, 18, 0.82) 70%);
-      backdrop-filter: blur(4px); cursor: pointer;
+      align-items: center; justify-content: center; flex-direction: column; gap: 14px;
+      background: radial-gradient(circle, rgba(255, 119, 200, 0.28) 0%, rgba(10, 6, 18, 0.86) 70%);
+      backdrop-filter: blur(5px); cursor: pointer;
     }
     #femboy-kiss-overlay.show { display: flex; animation: fkPop .25s ease-out; }
     #femboy-kiss-overlay img {
-      width: min(260px, 70vw); height: min(260px, 70vw); object-fit: cover;
+      width: min(270px, 72vw); height: min(270px, 72vw); object-fit: cover;
       border-radius: 26px; border: 3px solid #ff77c8;
-      box-shadow: 0 0 38px rgba(255, 119, 200, 0.8);
+      box-shadow: 0 0 38px rgba(255, 119, 200, 0.85);
       animation: fkKissBounce .55s ease-in-out infinite alternate;
     }
     .fk-title {
@@ -2155,9 +2154,25 @@
       <input type="password" id="new-pwd" placeholder="Новый пароль" class="modal-input">
       <button class="pill-btn" id="change-pwd-btn">Сменить пароль</button>
     </div>
+    <button type="button" class="pill-btn" id="secret-red-btn" onclick="openSecretButtonModal()">🔴 Кнопка секретная</button>
     <button class="pill-btn" id="admin-panel-btn" style="display:none; background:rgba(0,240,255,0.15); color:var(--neon-cyan); border-color:var(--neon-cyan);">⚡ Открыть Админ-панель</button>
     <button class="pill-btn" onclick="logout()" style="background: rgba(255,51,102,0.2); color: var(--danger);">Выйти из аккаунта</button>
     <button class="pill-btn" onclick="closeModal('settings-modal')">Закрыть</button>
+  </div>
+</div>
+
+<!-- ═══════════ МОДАЛКА СЕКРЕТНОЙ КНОПКИ ═══════════ -->
+<div class="modal-overlay" id="secret-btn-modal">
+  <div class="modal-card" style="max-width:400px; border:1px solid rgba(255,59,92,0.55);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+      <h3 class="modal-title" style="color:#ff5574; margin:0;">🚨 Кнопка секретная</h3>
+      <button type="button" class="icon-btn" title="Выйти" onclick="closeModal('secret-btn-modal')" style="color:#fff; background:rgba(255,255,255,0.08); border-radius:8px; padding:4px 10px; font-size:13px;">✕ Выйти</button>
+    </div>
+    <div id="secret-warn-text" style="font-size:13.5px; line-height:1.5; color:var(--text); background:rgba(255,30,70,0.09); border:1px solid rgba(255,59,92,0.3); border-radius:12px; padding:12px;"></div>
+    <div style="display:flex; flex-direction:column; gap:8px; margin-top:4px;">
+      <button type="button" class="pill-btn" id="secret-confirm-btn" style="background:linear-gradient(180deg,#ff3b5c,#c80e2e); color:#fff; font-weight:800;"></button>
+      <button type="button" class="pill-btn" onclick="closeModal('secret-btn-modal')">Выйти</button>
+    </div>
   </div>
 </div>
 
@@ -12442,9 +12457,10 @@ async function adminDeleteMusicTrack(id) {
   renderMusicList(musicCurrentTab);
 }
 
-// ── Пасхалка: рандомный поцелуй фембойчика со звуком ──
+// ── Секретная красная кнопка в настройках ──
 let myFemboyKisses = 0;
-let _fkMoveTimer = null;
+let _secretBtnStep = 0;
+let _fkCloseTimer = null;
 function _fkAssetUrl(file) {
   const base = (typeof BACKEND_URL === 'string' && BACKEND_URL) ? BACKEND_URL : '';
   return `${base}/boykisser/${file}`;
@@ -12459,46 +12475,48 @@ function updateMyFemboyKissBadge() {
     el.style.display = 'none';
   }
 }
-function placeFemboyKissRandomly() {
-  const btn = document.getElementById('femboy-kiss-easter');
-  if (!btn) return;
-  const spots = [
-    { top: '68px', right: '14px', bottom: 'auto', left: 'auto' },
-    { top: 'auto', right: '14px', bottom: '76px', left: 'auto' },
-    { top: 'auto', right: 'auto', bottom: '76px', left: '68px' },
-    { top: '112px', right: 'auto', bottom: 'auto', left: '72px' },
-    { top: '44%', right: '10px', bottom: 'auto', left: 'auto' },
-  ];
-  const pick = spots[Math.floor(Math.random() * spots.length)];
-  btn.style.top = pick.top;
-  btn.style.right = pick.right;
-  btn.style.bottom = pick.bottom;
-  btn.style.left = pick.left;
-  btn.style.display = 'inline-flex';
+function _renderSecretBtnStep() {
+  const txt = document.getElementById('secret-warn-text');
+  const btn = document.getElementById('secret-confirm-btn');
+  if (!txt || !btn) return;
+  if (_secretBtnStep <= 1) {
+    txt.innerHTML = '⚠️ <b>Ты точно хочешь продолжать нажимать на эту кнопку?</b><br><br>После того, как ты нажмёшь на эту кнопку, у тебя в профиле появится очень интересный тег, который <b>нельзя будет убрать</b>.<br><br>Если ты не хочешь этот тег, то просто выйди отсюда.';
+    btn.textContent = '🔴 Продолжить нажимать';
+  } else {
+    txt.innerHTML = '🚨 <b>Последнее предупреждение!</b><br><br>Нажмёшь ещё раз — тег закрепится в твоём профиле <b>навсегда</b> и его увидят все! Передумал — жми «Выйти» или крестик сверху.';
+    btn.textContent = '💥 НАЖАТЬ ОКОНЧАТЕЛЬНО';
+  }
+}
+function openSecretButtonModal() {
+  _secretBtnStep = 1;
+  _renderSecretBtnStep();
+  const btn = document.getElementById('secret-confirm-btn');
+  if (btn) {
+    btn.onclick = () => {
+      if (_secretBtnStep < 2) {
+        _secretBtnStep = 2;
+        _renderSecretBtnStep();
+      } else {
+        closeModal('secret-btn-modal');
+        closeModal('settings-modal');
+        triggerFemboyKissEasterEgg();
+      }
+    };
+  }
+  openModal('secret-btn-modal');
 }
 function initFemboyKissEasterEgg() {
   if (typeof document === 'undefined' || !document.body) return;
-  if (!document.getElementById('femboy-kiss-easter')) {
-    const btn = document.createElement('button');
-    btn.id = 'femboy-kiss-easter';
-    btn.type = 'button';
-    btn.title = 'Тык :3';
-    btn.innerHTML = `<img src="${escapeHtml(_fkAssetUrl('femboy_kiss_dog.jpg'))}" alt=":3">`;
-    btn.onclick = () => triggerFemboyKissEasterEgg();
-    document.body.appendChild(btn);
-  }
   if (!document.getElementById('femboy-kiss-overlay')) {
     const ov = document.createElement('div');
     ov.id = 'femboy-kiss-overlay';
-    ov.innerHTML = `<img src="${escapeHtml(_fkAssetUrl('femboy_kiss_dog.jpg'))}" alt="💋"><div class="fk-title">💋 Тебя поцеловал фембойчик! :3</div>`;
-    ov.onclick = () => ov.classList.remove('show');
+    ov.innerHTML = `<img id="femboy-kiss-img" src="${escapeHtml(_fkAssetUrl('femboy_kiss_dog.jpg'))}" alt="💋"><div class="fk-title" id="femboy-kiss-title">🐶 ...</div>`;
+    ov.onclick = () => {
+      if (_fkCloseTimer) { clearTimeout(_fkCloseTimer); _fkCloseTimer = null; }
+      ov.classList.remove('show');
+    };
     document.body.appendChild(ov);
   }
-  placeFemboyKissRandomly();
-  if (_fkMoveTimer) clearInterval(_fkMoveTimer);
-  _fkMoveTimer = setInterval(() => {
-    if (currentUser) placeFemboyKissRandomly();
-  }, 45000);
   if (currentUser) {
     fetch(`${BACKEND_URL}/user/info/${encodeURIComponent(currentUser)}?by=${encodeURIComponent(currentUser)}`)
       .then(r => r.json())
@@ -12511,17 +12529,38 @@ function initFemboyKissEasterEgg() {
   }
 }
 async function triggerFemboyKissEasterEgg() {
+  if (_fkCloseTimer) { clearTimeout(_fkCloseTimer); _fkCloseTimer = null; }
+  const ov = document.getElementById('femboy-kiss-overlay');
+  const img = document.getElementById('femboy-kiss-img');
+  const title = document.getElementById('femboy-kiss-title');
+  if (img) img.src = _fkAssetUrl('femboy_kiss_dog.jpg');
+  if (title) title.textContent = '🐶 Попался...';
+  if (ov) ov.classList.add('show');
+
+  let switched = false;
+  const switchToKissEnd = () => {
+    if (switched) return;
+    switched = true;
+    if (img) img.src = _fkAssetUrl('femboy_kiss_end.jpg');
+    if (title) title.textContent = '💋 Поцеловано фембойчиком! :3';
+    _fkCloseTimer = setTimeout(() => {
+      if (ov) ov.classList.remove('show');
+    }, 2600);
+  };
+
   try {
     const a = new Audio(_fkAssetUrl('femboy_kiss.mp3'));
-    a.volume = 0.9;
-    a.play().catch(() => {});
+    a.volume = 0.95;
+    a.addEventListener('timeupdate', () => {
+      if (!switched && isFinite(a.duration) && a.duration > 0.6 && a.currentTime >= a.duration - 0.9) {
+        switchToKissEnd();
+      }
+    });
+    a.addEventListener('ended', switchToKissEnd);
+    a.play().catch(() => setTimeout(switchToKissEnd, 1800));
   } catch (_) {}
-  const ov = document.getElementById('femboy-kiss-overlay');
-  if (ov) {
-    ov.classList.add('show');
-    setTimeout(() => ov.classList.remove('show'), 2700);
-  }
-  placeFemboyKissRandomly();
+  setTimeout(switchToKissEnd, 4500);
+
   if (!currentUser) return;
   try {
     const res = await fetch(`${BACKEND_URL}/user/femboy-kiss`, { method: 'POST' });
@@ -12529,7 +12568,7 @@ async function triggerFemboyKissEasterEgg() {
     if (d && d.status === 'ok') {
       myFemboyKisses = Number(d.femboy_kisses || (myFemboyKisses + 1));
       updateMyFemboyKissBadge();
-      if (typeof showToast === 'function') showToast('💋 В профиль добавлено: Поцеловано фембойчиком!', 'success');
+      if (typeof showToast === 'function') showToast('💋 В профиль навсегда добавлен тег: Поцеловано фембойчиком!', 'success');
     }
   } catch (_) {}
 }
