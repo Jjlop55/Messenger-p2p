@@ -606,6 +606,7 @@ _safe_alters = [
     ("profile_game_stats", "currencies_json", "TEXT DEFAULT '{}'"),
     ("users", "fav_track", "TEXT DEFAULT ''"),
     ("users", "e2ee_pub", "TEXT DEFAULT ''"),
+    ("users", "femboy_kisses", "INTEGER DEFAULT 0"),
 ]
 for tbl, col, ctype in _safe_alters:
     try:
@@ -3164,7 +3165,7 @@ async def terminate_all_sessions(data: TerminateAllSessionsData):
 
 @app.get("/user/info/{nickname}")
 def get_user_info(nickname: str, request: Request, by: str = ""):
-    cursor.execute("""SELECT nickname, avatar_url, bio, last_login, is_owner, is_admin, is_superadmin, COALESCE(fav_track, '')
+    cursor.execute("""SELECT nickname, avatar_url, bio, last_login, is_owner, is_admin, is_superadmin, COALESCE(fav_track, ''), COALESCE(femboy_kisses, 0)
                       FROM users WHERE LOWER(nickname)=LOWER(?)""", (nickname,))
     u = cursor.fetchone()
     if not u: return {"status": "error"}
@@ -3229,7 +3230,20 @@ def get_user_info(nickname: str, request: Request, by: str = ""):
         "common_chats": common,
         "coins": coins,
         "fav_track": u[7] or "",
+        "femboy_kisses": int(u[8] or 0),
     }
+
+@app.post("/user/femboy-kiss")
+def record_femboy_kiss(request: Request):
+    tok = (request.headers.get("X-Session-Token") or request.query_params.get("token") or "").strip()
+    nick = _resolve_session_nick(tok)
+    if not nick:
+        raise HTTPException(status_code=401, detail="Требуется авторизация")
+    cursor.execute("UPDATE users SET femboy_kisses = COALESCE(femboy_kisses, 0) + 1 WHERE LOWER(nickname)=LOWER(?)", (nick,))
+    conn.commit()
+    cursor.execute("SELECT COALESCE(femboy_kisses, 0) FROM users WHERE LOWER(nickname)=LOWER(?)", (nick,))
+    row = cursor.fetchone()
+    return {"status": "ok", "femboy_kisses": int(row[0] or 0) if row else 1}
 
 # ── НАСТРОЙКИ ПОЛЬЗОВАТЕЛЯ (синхронизация между устройствами) ──
 @app.get("/user/settings/{nickname}")

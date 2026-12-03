@@ -1089,6 +1089,37 @@
     .utp-poll-q { font-size: 13px; font-weight: 800; color: var(--neon-cyan); margin-bottom: 6px; }
     .utp-poll-opt { font-size: 12px; padding: 3px 0; color: #f4f7ff; }
     .utp-poll-hint { font-size: 10.5px; color: var(--text-dim); margin-top: 5px; }
+    /* Пасхалка: рандомный поцелуй фембойчика */
+    #femboy-kiss-easter {
+      position: fixed; z-index: 950; width: 34px; height: 34px; border-radius: 50%;
+      border: 1.5px solid rgba(255, 119, 200, 0.7);
+      background: rgba(24, 12, 34, 0.82);
+      box-shadow: 0 4px 14px rgba(255, 119, 200, 0.35);
+      cursor: pointer; display: none; align-items: center; justify-content: center;
+      overflow: hidden; opacity: 0.82; transition: transform .18s ease, opacity .18s ease;
+      padding: 0;
+    }
+    #femboy-kiss-easter:hover { opacity: 1; transform: scale(1.18) rotate(-6deg); }
+    #femboy-kiss-easter img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 50%; }
+    #femboy-kiss-overlay {
+      position: fixed; inset: 0; z-index: 99999; display: none;
+      align-items: center; justify-content: center; flex-direction: column; gap: 12px;
+      background: radial-gradient(circle, rgba(255, 119, 200, 0.28) 0%, rgba(10, 6, 18, 0.82) 70%);
+      backdrop-filter: blur(4px); cursor: pointer;
+    }
+    #femboy-kiss-overlay.show { display: flex; animation: fkPop .25s ease-out; }
+    #femboy-kiss-overlay img {
+      width: min(260px, 70vw); height: min(260px, 70vw); object-fit: cover;
+      border-radius: 26px; border: 3px solid #ff77c8;
+      box-shadow: 0 0 38px rgba(255, 119, 200, 0.8);
+      animation: fkKissBounce .55s ease-in-out infinite alternate;
+    }
+    .fk-title {
+      font-size: 20px; font-weight: 800; color: #ffb3e6;
+      text-shadow: 0 2px 14px rgba(255, 119, 200, 0.9); text-align: center; padding: 0 16px;
+    }
+    @keyframes fkPop { from { opacity: 0; transform: scale(0.82); } to { opacity: 1; transform: scale(1); } }
+    @keyframes fkKissBounce { from { transform: scale(1) rotate(-2deg); } to { transform: scale(1.06) rotate(2deg); } }
   </style>
 </head>
 <body>
@@ -1845,6 +1876,7 @@
 <div class="modal-overlay" id="profile-modal">
   <div class="modal-card">
     <h3 class="modal-title">👤 Мой профиль</h3>
+    <div id="prof-femboy-kiss-badge" style="display:none; align-self:flex-start; font-size:12px; font-weight:700; padding:4px 10px; border-radius:10px; background:rgba(255,119,200,0.16); border:1px solid rgba(255,119,200,0.5); color:#ff9ed8;">💋 Поцеловано фембойчиком</div>
     <div>
       <label style="font-size:12px; color:var(--text-dim);">Юзернейм:</label>
       <input type="text" id="prof-nick-input" class="modal-input" maxlength="8">
@@ -3037,6 +3069,7 @@ async function login(nickname, password) {
     if (typeof connectSignalWs === 'function') connectSignalWs();
     if (window.UtopiaE2EE) UtopiaE2EE.initForUser(currentUser);
     refreshRtcIceConfig();
+    if (typeof initFemboyKissEasterEgg === 'function') initFemboyKissEasterEgg();
 
     await loadChats();
     switchChat('general', '🌐 Общий чат');
@@ -3297,6 +3330,8 @@ document.getElementById('open-my-profile-btn').onclick = async () => {
       bioInput.value = d.bio || '';
       if (avInput && d.avatar_url != null) avInput.value = d.avatar_url;
       if (bioInput.oninput) bioInput.oninput();
+      myFemboyKisses = Math.max(myFemboyKisses || 0, Number(d.femboy_kisses || 0));
+      updateMyFemboyKissBadge();
     }
   } catch (_) {}
 };
@@ -10352,9 +10387,12 @@ async function openUserProfile(nick, memberData) {
   else if (d.is_admin) badges.push('⚡ Администратор');
   if (md.is_chat_owner) badges.push('🏷 Владелец группы');
   else if (md.role === 'admin') badges.push('🏷 Админ группы');
+  const kissHtml = (Number(d.femboy_kisses || 0) > 0)
+    ? `<span style="font-size:10px;font-weight:700;padding:3px 8px;border-radius:8px;background:rgba(255,119,200,0.18);border:1px solid rgba(255,119,200,0.55);color:#ff9ed8;">💋 Поцеловано фембойчиком${Number(d.femboy_kisses) > 1 ? ' ×' + Number(d.femboy_kisses) : ''}</span>`
+    : '';
   document.getElementById('up-badges').innerHTML = badges
     .map(b => `<span style="font-size:10px;font-weight:700;padding:3px 8px;border-radius:8px;background:rgba(255,255,255,.07);color:var(--text-sec);">${escapeHtml(b)}</span>`)
-    .join('');
+    .join('') + kissHtml;
 
   const tEl = document.getElementById('up-title');
   if (md.title) { tEl.style.display = 'inline-block'; tEl.textContent = md.title; }
@@ -12402,6 +12440,98 @@ async function adminDeleteMusicTrack(id) {
   });
   await loadMusicTracks();
   renderMusicList(musicCurrentTab);
+}
+
+// ── Пасхалка: рандомный поцелуй фембойчика со звуком ──
+let myFemboyKisses = 0;
+let _fkMoveTimer = null;
+function _fkAssetUrl(file) {
+  const base = (typeof BACKEND_URL === 'string' && BACKEND_URL) ? BACKEND_URL : '';
+  return `${base}/boykisser/${file}`;
+}
+function updateMyFemboyKissBadge() {
+  const el = document.getElementById('prof-femboy-kiss-badge');
+  if (!el) return;
+  if (myFemboyKisses > 0) {
+    el.style.display = 'inline-flex';
+    el.textContent = myFemboyKisses > 1 ? `💋 Поцеловано фембойчиком ×${myFemboyKisses}` : '💋 Поцеловано фембойчиком';
+  } else {
+    el.style.display = 'none';
+  }
+}
+function placeFemboyKissRandomly() {
+  const btn = document.getElementById('femboy-kiss-easter');
+  if (!btn) return;
+  const spots = [
+    { top: '68px', right: '14px', bottom: 'auto', left: 'auto' },
+    { top: 'auto', right: '14px', bottom: '76px', left: 'auto' },
+    { top: 'auto', right: 'auto', bottom: '76px', left: '68px' },
+    { top: '112px', right: 'auto', bottom: 'auto', left: '72px' },
+    { top: '44%', right: '10px', bottom: 'auto', left: 'auto' },
+  ];
+  const pick = spots[Math.floor(Math.random() * spots.length)];
+  btn.style.top = pick.top;
+  btn.style.right = pick.right;
+  btn.style.bottom = pick.bottom;
+  btn.style.left = pick.left;
+  btn.style.display = 'inline-flex';
+}
+function initFemboyKissEasterEgg() {
+  if (typeof document === 'undefined' || !document.body) return;
+  if (!document.getElementById('femboy-kiss-easter')) {
+    const btn = document.createElement('button');
+    btn.id = 'femboy-kiss-easter';
+    btn.type = 'button';
+    btn.title = 'Тык :3';
+    btn.innerHTML = `<img src="${escapeHtml(_fkAssetUrl('femboy_kiss_dog.jpg'))}" alt=":3">`;
+    btn.onclick = () => triggerFemboyKissEasterEgg();
+    document.body.appendChild(btn);
+  }
+  if (!document.getElementById('femboy-kiss-overlay')) {
+    const ov = document.createElement('div');
+    ov.id = 'femboy-kiss-overlay';
+    ov.innerHTML = `<img src="${escapeHtml(_fkAssetUrl('femboy_kiss_dog.jpg'))}" alt="💋"><div class="fk-title">💋 Тебя поцеловал фембойчик! :3</div>`;
+    ov.onclick = () => ov.classList.remove('show');
+    document.body.appendChild(ov);
+  }
+  placeFemboyKissRandomly();
+  if (_fkMoveTimer) clearInterval(_fkMoveTimer);
+  _fkMoveTimer = setInterval(() => {
+    if (currentUser) placeFemboyKissRandomly();
+  }, 45000);
+  if (currentUser) {
+    fetch(`${BACKEND_URL}/user/info/${encodeURIComponent(currentUser)}?by=${encodeURIComponent(currentUser)}`)
+      .then(r => r.json())
+      .then(d => {
+        if (d && d.status === 'ok') {
+          myFemboyKisses = Number(d.femboy_kisses || 0);
+          updateMyFemboyKissBadge();
+        }
+      }).catch(() => {});
+  }
+}
+async function triggerFemboyKissEasterEgg() {
+  try {
+    const a = new Audio(_fkAssetUrl('femboy_kiss.mp3'));
+    a.volume = 0.9;
+    a.play().catch(() => {});
+  } catch (_) {}
+  const ov = document.getElementById('femboy-kiss-overlay');
+  if (ov) {
+    ov.classList.add('show');
+    setTimeout(() => ov.classList.remove('show'), 2700);
+  }
+  placeFemboyKissRandomly();
+  if (!currentUser) return;
+  try {
+    const res = await fetch(`${BACKEND_URL}/user/femboy-kiss`, { method: 'POST' });
+    const d = await res.json();
+    if (d && d.status === 'ok') {
+      myFemboyKisses = Number(d.femboy_kisses || (myFemboyKisses + 1));
+      updateMyFemboyKissBadge();
+      if (typeof showToast === 'function') showToast('💋 В профиль добавлено: Поцеловано фембойчиком!', 'success');
+    }
+  } catch (_) {}
 }
 </script>
 </body>
