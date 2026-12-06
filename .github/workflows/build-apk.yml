@@ -1,4 +1,4 @@
-name: Build UtopiaChat APK
+name: Build FurHub APK
 
 on:
   push:
@@ -7,6 +7,9 @@ on:
       - 'android-app/**'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -31,8 +34,21 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
-      - name: Upload UtopiaChat APK
+      - name: Rename APK
+        working-directory: .
+        run: cp android-app/app/build/outputs/apk/debug/app-debug.apk android-app/app/build/outputs/apk/debug/FurHub.apk
+
+      - name: Upload FurHub APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UtopiaChat-APK
-          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          name: FurHub-APK
+          path: android-app/app/build/outputs/apk/debug/FurHub.apk
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: ФурХаб APK (Latest)
+          body: Актуальная сборка Android APK для мессенджера ФурХаб.
+          files: android-app/app/build/outputs/apk/debug/FurHub.apk
+          make_latest: true

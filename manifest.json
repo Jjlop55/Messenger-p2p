@@ -1,7 +1,7 @@
 {
-  "name": "Utopia Messenger",
-  "short_name": "UtopiaChat",
-  "description": "Мессенджер UtopiaChat",
+  "name": "ФурХаб",
+  "short_name": "ФурХаб",
+  "description": "Мессенджер ФурХаб",
   "start_url": "./",
   "display": "standalone",
   "orientation": "portrait",
@@ -9,9 +9,9 @@
   "theme_color": "#0b101e",
   "icons": [
     {
-      "src": "./icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
+      "src": "./furhub-logo.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
       "purpose": "any maskable"
     }
   ]
