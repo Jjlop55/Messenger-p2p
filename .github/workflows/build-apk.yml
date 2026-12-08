@@ -31,24 +31,51 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Build Release APK
+        run: gradle assembleRelease --no-daemon
 
-      - name: Rename APK
+      - name: Align and Sign Release APK (V1/V2/V3)
         working-directory: .
-        run: cp android-app/app/build/outputs/apk/debug/app-debug.apk android-app/app/build/outputs/apk/debug/FurHub.apk
+        run: |
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          RAW_APK="android-app/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="android-app/app/build/outputs/apk/release/app-release-aligned.apk"
+          OUT_APK="android-app/app/build/outputs/apk/release/FurHub.apk"
+
+          keytool -genkeypair -v \
+            -keystore /tmp/furhub-release.jks \
+            -alias furhub \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass furhub2026 \
+            -keypass furhub2026 \
+            -dname "CN=FurHub, OU=Mobile, O=FurHub, L=Moscow, C=RU"
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$RAW_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/furhub-release.jks \
+            --ks-key-alias furhub \
+            --ks-pass pass:furhub2026 \
+            --key-pass pass:furhub2026 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
 
       - name: Upload FurHub APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FurHub-APK
-          path: android-app/app/build/outputs/apk/debug/FurHub.apk
+          path: android-app/app/build/outputs/apk/release/FurHub.apk
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: ФурХаб APK (Latest)
-          body: Актуальная сборка Android APK для мессенджера ФурХаб.
-          files: android-app/app/build/outputs/apk/debug/FurHub.apk
+          body: Актуальная release-сборка Android APK для мессенджера ФурХаб.
+          files: android-app/app/build/outputs/apk/release/FurHub.apk
           make_latest: true
